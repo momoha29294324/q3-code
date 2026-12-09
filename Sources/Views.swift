@@ -1977,8 +1977,8 @@ struct Composer: View {
     if cmd.name == "/rename" {
       text = "/rename "
     } else if cmd.isLocal {
-      text = ""
-      s.send(cmd.name)
+      // Si la commande est refusée (Qwen occupé sur un autre fil), elle reste dans la zone de saisie.
+      text = s.send(cmd.name) ? "" : cmd.name
     } else {
       text = cmd.name + " "
     }

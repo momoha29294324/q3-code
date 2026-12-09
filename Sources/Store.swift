@@ -991,6 +991,13 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty || !attachments.isEmpty else { return false }
 
+    // Un seul Pi : tant qu'il travaille sur un autre fil, rien ne part d'ici — ni message, ni commande « / »
+    // (/stop arrêterait Qwen en plein travail). Seul /new reste permis : il ouvre juste un fil neuf.
+    if working && !liveShown && !(attachments.isEmpty && trimmed == "/new") {
+      showToast("Qwen travaille sur un autre fil — attends ou arrête-le")
+      return false
+    }
+
     if attachments.isEmpty {
       if trimmed == "/new" { openNewThreadModal(); return true }
       if trimmed == "/stop" { stopServer(); return true }
@@ -1004,11 +1011,6 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
       }
     }
 
-    // Un seul Pi : tant qu'il travaille sur un autre fil, rien ne part d'ici (il faudrait l'arrêter).
-    if working && !liveShown {
-      showToast("Qwen travaille sur un autre fil — attends ou arrête-le")
-      return false
-    }
     if loadingThread {
       showToast("Le fil est encore en cours de chargement")
       return false
