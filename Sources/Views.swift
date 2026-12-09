@@ -33,17 +33,16 @@ func thinkingLabel(_ raw: String) -> String {
   }
 }
 
-let qwenLogo: NSImage? = Bundle.main.url(forResource: "qwen", withExtension: "png").flatMap { NSImage(contentsOf: $0) }
 let q3Logo: NSImage? = Bundle.main.url(forResource: "q3-mark", withExtension: "png").flatMap { NSImage(contentsOf: $0) }
 
 struct QwenMark: View {
   var size: CGFloat = 16
   var body: some View {
-    if let i = qwenLogo {
-      Image(nsImage: i).resizable().interpolation(.high).frame(width: size, height: size)
-    } else {
-      Image(systemName: "sparkle").foregroundColor(T.accent)
-    }
+    // Marque neutre pour le modèle (pas le logo officiel de Qwen, marque d'Alibaba)
+    Image(systemName: "sparkle")
+      .font(.system(size: size * 0.82, weight: .semibold))
+      .foregroundColor(Color(hex: 0x1A3BFF))
+      .frame(width: size, height: size)
   }
 }
 

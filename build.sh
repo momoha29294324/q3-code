@@ -16,7 +16,6 @@ cp Info.plist "$APP/Contents/Info.plist"
 cp Q3Code "$APP/Contents/MacOS/Q3Code"
 cp icon/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 cp icon/q3-mark.png "$APP/Contents/Resources/q3-mark.png"
-cp icon/qwen.png "$APP/Contents/Resources/qwen.png"
 
 codesign -s - --force --deep "$APP"
 rm -f Q3Code
