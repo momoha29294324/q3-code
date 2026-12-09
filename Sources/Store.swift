@@ -2,6 +2,7 @@ import Foundation
 import SwiftUI
 import AppKit
 import Darwin
+import ImageIO
 import Observation
 
 struct Attachment: Identifiable {
@@ -122,6 +123,8 @@ enum PaletteMode: Equatable {
   @ObservationIgnored private let ioQueue = DispatchQueue(label: "local.q3code.threads", qos: .userInitiated)
   @ObservationIgnored private var toastWork: DispatchWorkItem?
   @ObservationIgnored private var itemsCache: [String: (date: Date, items: [Item])] = [:]
+  @ObservationIgnored private var cacheOrder: [String] = []
+  @ObservationIgnored private let maxCachedThreads = 4
   @ObservationIgnored private var pendingTextDelta = ""
   @ObservationIgnored private var pendingThinkingDelta = ""
   @ObservationIgnored private var flushScheduled = false
@@ -297,7 +300,10 @@ enum PaletteMode: Equatable {
     mode = m
     UserDefaults.standard.set(m, forKey: "mode")
     current = nil; loadingThread = false; items = []; threads = []; contextUsed = 0
-    itemsCache.removeAll()
+    itemsCache.removeAll(keepingCapacity: false)
+    cacheOrder.removeAll(keepingCapacity: false)
+    MDCache.shared.purge()
+    malloc_zone_pressure_relief(nil, 0)
     startPi(cwd: cwd)
     if isAbli { DispatchQueue.main.asyncAfter(deadline: .now() + 4) { self.loadThreads() } }
     else { loadThreads() }
@@ -382,24 +388,28 @@ enum PaletteMode: Equatable {
       for dir in (try? fm.contentsOfDirectory(atPath: dirRoot)) ?? [] {
         let d = dirRoot + "/" + dir
         for f in (try? fm.contentsOfDirectory(atPath: d)) ?? [] where f.hasSuffix(".jsonl") {
-          let p = d + "/" + f
-          guard let h = FileHandle(forReadingAtPath: p) else { continue }
-          let head = String(decoding: (try? h.read(upToCount: 64_000)) ?? Data(), as: UTF8.self)
-          try? h.close()
-          var cwd = "", title = "", name = ""
-          for l in head.split(separator: "\n") {
-            guard let j = try? JSONSerialization.jsonObject(with: Data(l.utf8)) as? [String: Any] else { continue }
-            if j["type"] as? String == "session" { cwd = j["cwd"] as? String ?? "" }
-            if j["type"] as? String == "session_info", let n = j["name"] as? String { name = n }
-            if title.isEmpty, let m = j["message"] as? [String: Any], m["role"] as? String == "user" { title = Store.text(of: m) }
+          autoreleasepool {
+            let p = d + "/" + f
+            guard let h = FileHandle(forReadingAtPath: p) else { return }
+            let head = String(decoding: (try? h.read(upToCount: 16_384)) ?? Data(), as: UTF8.self)
+            try? h.close()
+            var cwd = "", title = "", name = ""
+            for l in head.split(separator: "\n") {
+              guard let j = try? JSONSerialization.jsonObject(with: Data(l.utf8)) as? [String: Any] else { continue }
+              if j["type"] as? String == "session" { cwd = j["cwd"] as? String ?? "" }
+              if j["type"] as? String == "session_info", let n = j["name"] as? String { name = n }
+              if title.isEmpty, let m = j["message"] as? [String: Any], m["role"] as? String == "user" { title = Store.text(of: m) }
+              if !cwd.isEmpty && !title.isEmpty && !name.isEmpty { break }
+            }
+            if title.isEmpty && name.isEmpty { return }
+            let date = (try? fm.attributesOfItem(atPath: p)[.modificationDate] as? Date) ?? .distantPast
+            let cleanTitle = name.isEmpty ? String(title.prefix(90)).replacingOccurrences(of: "\n", with: " ") : name
+            out.append(ThreadInfo(path: p, cwd: cwd, title: cleanTitle, date: date))
           }
-          if title.isEmpty && name.isEmpty { continue }
-          let date = (try? fm.attributesOfItem(atPath: p)[.modificationDate] as? Date) ?? .distantPast
-          let cleanTitle = name.isEmpty ? String(title.prefix(90)).replacingOccurrences(of: "\n", with: " ") : name
-          out.append(ThreadInfo(path: p, cwd: cwd, title: cleanTitle, date: date))
         }
       }
       out.sort { $0.date > $1.date }
+      malloc_zone_pressure_relief(nil, 0)
       DispatchQueue.main.async {
         guard let self, !self.isAbli else { return }
         if self.threads != out { self.threads = out }
@@ -441,20 +451,46 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
     return ((m["content"] as? [[String: Any]]) ?? []).compactMap { $0["type"] as? String == "text" ? $0["text"] as? String : nil }.joined(separator: "\n")
   }
 
+  nonisolated static func cap(_ s: String, limit: Int) -> String {
+    guard s.count > limit else { return s }
+    return String(s.prefix(limit)) + "\n… (tronqué)"
+  }
+
+  nonisolated static func thumbnail(from data: Data, maxPx: Int = 256) -> NSImage? {
+    let opts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+    guard let src = CGImageSourceCreateWithData(data as CFData, opts as CFDictionary) else { return nil }
+    let thumbOpts: [CFString: Any] = [
+      kCGImageSourceCreateThumbnailFromImageAlways: true,
+      kCGImageSourceShouldCacheImmediately: true,
+      kCGImageSourceCreateThumbnailWithTransform: true,
+      kCGImageSourceThumbnailMaxPixelSize: maxPx,
+    ]
+    guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary) else { return nil }
+    return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+  }
+
   nonisolated static func images(of m: [String: Any]) -> [NSImage] {
     guard let arr = m["content"] as? [[String: Any]] else { return [] }
     return arr.compactMap { b in
       guard b["type"] as? String == "image", let s = b["data"] as? String, let d = Data(base64Encoded: s) else { return nil }
-      return NSImage(data: d)
+      return thumbnail(from: d)
     }
   }
 
-  // Lecture directe ultra-rapide d'une session locale Pi (.jsonl) en suivant la chaîne parentId active.
+  // Représentation compacte d'un message extrait ligne par ligne (aucun NSDictionary JSON conservé en RAM !).
+  private enum CompactMsg {
+    case user(String, [NSImage], Date)
+    case assistant(thoughts: [String], texts: [String], calls: [Step], ts: Date)
+    case toolResult(id: String, detail: String, isError: Bool)
+  }
+
+  // Lecture mappée + streaming ligne par ligne : zéro pic Malloc Large, autoreleasepool sur chaque ligne.
   nonisolated static func loadLocalSession(at path: String) -> [Item]? {
-    guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return nil }
-    var byId: [String: (parentId: String?, message: [String: Any]?)] = [:]
+    defer { malloc_zone_pressure_relief(nil, 0) }
+    guard let data = try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe) else { return nil }
+    var byId: [String: (parentId: String?, msg: CompactMsg?)] = [:]
     var lastId: String? = nil
-    var sequentialMsgs: [[String: Any]] = []
+    var sequential: [CompactMsg] = []
 
     data.withUnsafeBytes { raw in
       guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
@@ -465,17 +501,45 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
         if i == total || base[i] == 0x0A {
           var end = i
           if end > start && base[end - 1] == 0x0D { end -= 1 }
-          if end > start {
-            let slice = Data(bytes: base + start, count: end - start)
-            if let j = try? JSONSerialization.jsonObject(with: slice) as? [String: Any] {
+          let len = end - start
+          if len > 0 {
+            autoreleasepool {
+              let slice = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base + start), count: len, deallocator: .none)
+              guard let j = try? JSONSerialization.jsonObject(with: slice) as? [String: Any] else { return }
               let id = j["id"] as? String
               let parent = j["parentId"] as? String
-              let msg = (j["type"] as? String == "message") ? (j["message"] as? [String: Any]) : nil
+              var compact: CompactMsg? = nil
+              if j["type"] as? String == "message", let m = j["message"] as? [String: Any] {
+                let role = m["role"] as? String ?? ""
+                let ts = Date(timeIntervalSince1970: ((m["timestamp"] as? Double) ?? 0) / 1000)
+                if role == "user" {
+                  compact = .user(cap(text(of: m), limit: 32_000), images(of: m), ts)
+                } else if role == "assistant" {
+                  var thoughts: [String] = []
+                  var texts: [String] = []
+                  var calls: [Step] = []
+                  for b in (m["content"] as? [[String: Any]]) ?? [] {
+                    switch b["type"] as? String {
+                    case "thinking":
+                      if let s = b["thinking"] as? String, !s.isEmpty { thoughts.append(cap(s, limit: 32_000)) }
+                    case "text":
+                      if let s = b["text"] as? String, !s.isEmpty { texts.append(s) }
+                    case "toolCall":
+                      let cid = b["id"] as? String ?? UUID().uuidString
+                      calls.append(Store.toolStep(id: cid, name: b["name"] as? String ?? "tool", args: b["arguments"] as? [String: Any] ?? [:], time: ts))
+                    default: break
+                    }
+                  }
+                  compact = .assistant(thoughts: thoughts, texts: texts, calls: calls, ts: ts)
+                } else if role == "toolResult", let cid = m["toolCallId"] as? String {
+                  compact = .toolResult(id: cid, detail: cap(text(of: m), limit: 24_000), isError: m["isError"] as? Bool ?? false)
+                }
+              }
               if let id {
-                byId[id] = (parent, msg)
+                byId[id] = (parent, compact)
                 lastId = id
               }
-              if let msg { sequentialMsgs.append(msg) }
+              if let compact { sequential.append(compact) }
             }
           }
           start = i + 1
@@ -484,24 +548,62 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
       }
     }
 
-    // Reconstruit la branche active depuis la dernière entrée (identique à Pi get_messages)
-    var msgs: [[String: Any]] = []
+    var active: [CompactMsg] = []
     if let leaf = lastId, !byId.isEmpty {
       var cur: String? = leaf
       var guardCount = 0
       while let cid = cur, guardCount < 50_000 {
         guardCount += 1
         guard let node = byId[cid] else { break }
-        if let m = node.message { msgs.append(m) }
+        if let m = node.msg { active.append(m) }
         cur = node.parentId
       }
-      msgs.reverse()
+      active.reverse()
     } else {
-      msgs = sequentialMsgs
+      active = sequential
     }
+    byId.removeAll(keepingCapacity: false)
+    sequential.removeAll(keepingCapacity: false)
 
-    guard !msgs.isEmpty else { return nil }
-    return rebuild(msgs)
+    guard !active.isEmpty else { return nil }
+    var items: [Item] = []
+    var turn: Turn?
+    func flush() { if var t = turn { t.working = false; items.append(.turn(t)); turn = nil } }
+    for m in active {
+      switch m {
+      case .user(let txt, let imgs, let ts):
+        flush()
+        items.append(.user(UUID(), txt, imgs, ts))
+      case .assistant(let thoughts, let texts, let calls, let ts):
+        if turn == nil { turn = Turn(start: ts) }
+        for th in thoughts {
+          turn!.steps.append(Step(id: UUID().uuidString, kind: "thought", title: "Thought", detail: th, time: ts))
+        }
+        for tx in texts {
+          if !turn!.answer.isEmpty { turn!.steps.append(Step(id: UUID().uuidString, kind: "note", title: turn!.answer, time: ts)) }
+          turn!.answer = tx
+        }
+        turn!.steps.append(contentsOf: calls)
+        turn!.end = ts
+      case .toolResult(let cid, let detail, let isError):
+        if let i = turn?.steps.firstIndex(where: { $0.id == cid }) {
+          turn!.steps[i].detail = detail
+          turn!.steps[i].isError = isError
+        }
+      }
+    }
+    flush()
+    return items
+  }
+
+  private func cacheItems(_ built: [Item], for path: String, date: Date) {
+    itemsCache[path] = (date, built)
+    cacheOrder.removeAll { $0 == path }
+    cacheOrder.append(path)
+    while cacheOrder.count > maxCachedThreads {
+      let oldest = cacheOrder.removeFirst()
+      itemsCache.removeValue(forKey: oldest)
+    }
   }
 
   func startPi(cwd: String, then: (() -> Void)? = nil) {
@@ -558,25 +660,27 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
   func open(_ t: ThreadInfo) {
     guard current?.path != t.path || (items.isEmpty && !loadingThread) else { return }
     flushStreamDeltas()
+    MDCache.shared.purge()
     current = t
     let targetPath = t.path
 
-    // 1. Cache mémoire instantané (0 ms, zéro flash !)
+    // 1. Cache mémoire borné (0 ms, zéro flash !)
     if let cached = itemsCache[targetPath], cached.date == t.date {
       items = cached.items
       loadingThread = false
     } else if !isAbli {
-      // 2. Lecture locale directe sur disque (~2 ms) sans jamais afficher l'écran d'accueil
+      // 2. Lecture locale mappée directe sur disque (~2 ms) sans jamais afficher l'écran d'accueil
       loadingThread = true
       ioQueue.async { [weak self] in
         let built = Store.loadLocalSession(at: targetPath)
         DispatchQueue.main.async {
           guard let self, self.current?.path == targetPath else { return }
           if let built {
-            self.itemsCache[targetPath] = (t.date, built)
+            self.cacheItems(built, for: targetPath, date: t.date)
             self.items = built
             self.loadingThread = false
           }
+          malloc_zone_pressure_relief(nil, 0)
         }
       }
     } else {
@@ -595,9 +699,10 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
             let msgs = ((r["data"] as? [String: Any])?["messages"] as? [[String: Any]]) ?? (r["data"] as? [[String: Any]]) ?? []
             self.ioQueue.async {
               let built = Store.rebuild(msgs)
+              malloc_zone_pressure_relief(nil, 0)
               DispatchQueue.main.async {
                 guard self.current?.path == targetPath else { return }
-                self.itemsCache[targetPath] = (t.date, built)
+                self.cacheItems(built, for: targetPath, date: t.date)
                 self.items = built
                 self.loadingThread = false
                 self.refreshState()
@@ -627,7 +732,7 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
           switch b["type"] as? String {
           case "thinking":
             if let s = b["thinking"] as? String, !s.isEmpty {
-              turn!.steps.append(Step(id: UUID().uuidString, kind: "thought", title: "Thought", detail: s, time: ts))
+              turn!.steps.append(Step(id: UUID().uuidString, kind: "thought", title: "Thought", detail: cap(s, limit: 32_000), time: ts))
             }
           case "text":
             if let s = b["text"] as? String, !s.isEmpty {
@@ -642,7 +747,7 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
         }
         turn!.end = ts
       } else if role == "toolResult", let id = m["toolCallId"] as? String, let i = turn!.steps.firstIndex(where: { $0.id == id }) {
-        turn!.steps[i].detail = text(of: m)
+        turn!.steps[i].detail = cap(text(of: m), limit: 24_000)
         turn!.steps[i].isError = m["isError"] as? Bool ?? false
       }
     }
@@ -830,7 +935,7 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
     case "tool_execution_end":
       flushStreamDeltas()
       let id = e["toolCallId"] as? String ?? ""
-      let res = Store.text(of: (e["result"] as? [String: Any]) ?? [:])
+      let res = Store.cap(Store.text(of: (e["result"] as? [String: Any]) ?? [:]), limit: 24_000)
       mutateTurn { t in
         if let i = t.steps.firstIndex(where: { $0.id == id }) {
           t.steps[i].running = false
@@ -843,17 +948,18 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
       working = false
       mutateTurn { $0.working = false; $0.end = Date() }
       if let cur = current {
-        itemsCache[cur.path] = (Date(), items)
+        cacheItems(items, for: cur.path, date: Date())
       }
       loadThreads()
       pi.send(["type": "get_state"]) { [weak self] r in
         if let d = r["data"] as? [String: Any], let f = d["sessionFile"] as? String, let self {
           if let found = self.threads.first(where: { $0.path == f }) {
             self.current = found
-            self.itemsCache[found.path] = (found.date, self.items)
+            self.cacheItems(self.items, for: found.path, date: found.date)
           }
         }
       }
+      malloc_zone_pressure_relief(nil, 0)
     case "session_info_changed": loadThreads()
     case "thinking_level_changed": if let l = e["level"] as? String { thinking = l }
     default: break

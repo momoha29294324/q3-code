@@ -41,25 +41,29 @@ private final class LogReader: @unchecked Sendable {
   private func num(_ s: Substring) -> Double { Double(s.replacingOccurrences(of: ",", with: "")) ?? 0 }
 
   func step() -> Snapshot? {
-    guard let p = newestLog() else { return nil }
-    var changed = false
-    if p != logPath {
-      logPath = p; logOffset = 0; pending = ""; reqs = []; last = nil; prefillMs = [:]; experts = "—"; model = "—"
-      changed = true
+    autoreleasepool {
+      guard let p = newestLog() else { return nil }
+      var changed = false
+      if p != logPath {
+        logPath = p; logOffset = 0; pending = ""; reqs = []; last = nil; prefillMs = [:]; experts = "—"; model = "—"
+        changed = true
+      }
+      guard let h = FileHandle(forReadingAtPath: p) else { return nil }
+      defer { try? h.close() }
+      let size = (try? h.seekToEnd()) ?? 0
+      if size < logOffset { logOffset = 0 }
+      if size == logOffset { return changed ? Snapshot(model: model, experts: experts, reqs: reqs, last: last) : nil }
+      try? h.seek(toOffset: logOffset)
+      let data = h.readDataToEndOfFile()
+      logOffset += UInt64(data.count)
+      pending += String(decoding: data, as: UTF8.self)
+      var lines = pending.components(separatedBy: "\n")
+      pending = lines.removeLast()
+      for l in lines { if parse(l) { changed = true } }
+      if reqs.count > 200 { reqs.removeFirst(reqs.count - 200) }
+      if prefillMs.count > 200 { prefillMs.removeAll(keepingCapacity: false) }
+      return changed ? Snapshot(model: model, experts: experts, reqs: reqs, last: last) : nil
     }
-    guard let h = FileHandle(forReadingAtPath: p) else { return nil }
-    defer { try? h.close() }
-    let size = (try? h.seekToEnd()) ?? 0
-    if size < logOffset { logOffset = 0 }
-    if size == logOffset { return changed ? Snapshot(model: model, experts: experts, reqs: reqs, last: last) : nil }
-    try? h.seek(toOffset: logOffset)
-    let data = h.readDataToEndOfFile()
-    logOffset += UInt64(data.count)
-    pending += String(decoding: data, as: UTF8.self)
-    var lines = pending.components(separatedBy: "\n")
-    pending = lines.removeLast()
-    for l in lines { if parse(l) { changed = true } }
-    return changed ? Snapshot(model: model, experts: experts, reqs: reqs, last: last) : nil
   }
 
   private func parse(_ l: String) -> Bool {
@@ -111,6 +115,12 @@ private final class LogReader: @unchecked Sendable {
   var vision = false
 
   @ObservationIgnored private let ioQueue = DispatchQueue(label: "local.q3code.monitor", qos: .utility)
+  @ObservationIgnored private let session: URLSession = {
+    let cfg = URLSessionConfiguration.ephemeral
+    cfg.urlCache = nil
+    cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+    return URLSession(configuration: cfg)
+  }()
   @ObservationIgnored private let reader = LogReader()
   @ObservationIgnored private var lastOut: Double?
   @ObservationIgnored private var lastT = Date()
@@ -157,7 +167,7 @@ private final class LogReader: @unchecked Sendable {
     pollInFlight = true
     var req = URLRequest(url: URL(string: "http://127.0.0.1:8002/status")!)
     req.timeoutInterval = 0.6
-    URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
+    session.dataTask(with: req) { [weak self] data, _, _ in
       let j = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
       DispatchQueue.main.async {
         guard let self else { return }
@@ -205,7 +215,7 @@ private final class LogReader: @unchecked Sendable {
   func fetchModels() {
     var req = URLRequest(url: URL(string: "http://127.0.0.1:8002/v1/models")!)
     req.timeoutInterval = 1
-    URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
+    session.dataTask(with: req) { [weak self] data, _, _ in
       let m = (data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["data"] as? [[String: Any]])?.first
       DispatchQueue.main.async {
         guard let self else { return }

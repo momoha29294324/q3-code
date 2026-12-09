@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Darwin
 
 extension Notification.Name {
   static let toggleSidebar = Notification.Name("q3code.toggleSidebar")
@@ -9,6 +10,8 @@ extension Notification.Name {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
   func applicationDidFinishLaunching(_ n: Notification) {
+    URLCache.shared.memoryCapacity = 0
+    URLCache.shared.diskCapacity = 0
     NSApp.setActivationPolicy(.regular)
     NSApp.activate(ignoringOtherApps: true)
     if let w = NSApp.windows.first {
@@ -18,6 +21,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       w.backgroundColor = NSColor(red: 0.04, green: 0.04, blue: 0.04, alpha: 1)
       w.isMovableByWindowBackground = true
     }
+  }
+  func applicationDidResignActive(_ n: Notification) {
+    malloc_zone_pressure_relief(nil, 0)
   }
   func applicationShouldTerminateAfterLastWindowClosed(_ s: NSApplication) -> Bool { true }
 }

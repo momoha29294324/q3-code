@@ -1864,19 +1864,21 @@ struct Composer: View {
     guard let tiff = img.tiffRepresentation,
           let rep = NSBitmapImageRep(data: tiff),
           let png = rep.representation(using: .png, properties: [:]) else { return }
-    attachments.append(Attachment(url: nil, name: "capture.png", mimeType: "image/png", isImage: true, data: png, preview: img))
+    let thumb = Store.thumbnail(from: png, maxPx: 160) ?? img
+    attachments.append(Attachment(url: nil, name: "capture.png", mimeType: "image/png", isImage: true, data: png, preview: thumb))
   }
 
   func attachURL(_ u: URL) {
     let ext = u.pathExtension.lowercased()
     let imgExts = ["png", "jpg", "jpeg", "webp", "gif", "heic"]
-    if imgExts.contains(ext), let raw = try? Data(contentsOf: u), let img = NSImage(data: raw) {
+    if imgExts.contains(ext), let raw = try? Data(contentsOf: u) {
       let mime = ext == "jpg" || ext == "jpeg" ? "image/jpeg" : (ext == "webp" ? "image/webp" : (ext == "gif" ? "image/gif" : "image/png"))
       var payload = raw
-      if ext == "heic", let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff), let png = rep.representation(using: .png, properties: [:]) {
+      if ext == "heic", let img = NSImage(data: raw), let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff), let png = rep.representation(using: .png, properties: [:]) {
         payload = png
       }
-      attachments.append(Attachment(url: u, name: u.lastPathComponent, mimeType: ext == "heic" ? "image/png" : mime, isImage: true, data: payload, preview: img))
+      let thumb = Store.thumbnail(from: payload, maxPx: 160)
+      attachments.append(Attachment(url: u, name: u.lastPathComponent, mimeType: ext == "heic" ? "image/png" : mime, isImage: true, data: payload, preview: thumb))
     } else {
       attachments.append(Attachment(url: u, name: u.lastPathComponent, mimeType: "application/octet-stream", isImage: false, data: nil, preview: nil))
     }

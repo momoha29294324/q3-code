@@ -1,7 +1,8 @@
 import Foundation
+import Darwin
 
 // Pi en mode RPC : une ligne JSON par commande (stdin) / par événement (stdout).
-// Lancement du processus, écriture stdin et parsing stdout tournent hors du thread UI (zéro lag au changement de projet).
+// Lancement du processus, écriture stdin et parsing stdout tournent hors du thread UI (zéro lag, faible pic RAM).
 final class PiProcess {
   private var proc: Process?
   private var inPipe = Pipe()
@@ -136,13 +137,14 @@ final class PiProcess {
     }
   }
 
-  // Exécuté sur readQueue uniquement : balaye uniquement les nouveaux octets en O(N).
+  // Exécuté sur readQueue uniquement : balaye uniquement les nouveaux octets en O(N), libère immédiatement les gros tampons.
   private func feed(_ d: Data, gen: Int) {
     let oldCount = buffer.count
     buffer.append(d)
     var searchStart = max(scanPos, oldCount)
     var lineStart = 0
     var parsed: [[String: Any]] = []
+    var sawLarge = false
 
     buffer.withUnsafeBytes { raw in
       guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
@@ -152,10 +154,14 @@ final class PiProcess {
         if base[i] == 0x0A {
           var end = i
           if end > lineStart && base[end - 1] == 0x0D { end -= 1 }
-          if end > lineStart {
-            let slice = Data(bytes: base + lineStart, count: end - lineStart)
-            if let j = try? JSONSerialization.jsonObject(with: slice) as? [String: Any] {
-              parsed.append(j)
+          let len = end - lineStart
+          if len > 0 {
+            if len > 131_072 { sawLarge = true }
+            autoreleasepool {
+              let slice = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base + lineStart), count: len, deallocator: .none)
+              if let j = try? JSONSerialization.jsonObject(with: slice) as? [String: Any] {
+                parsed.append(j)
+              }
             }
           }
           lineStart = i + 1
@@ -167,7 +173,7 @@ final class PiProcess {
 
     if lineStart > 0 {
       if lineStart >= buffer.count {
-        buffer.removeAll(keepingCapacity: buffer.count < 262_144)
+        buffer.removeAll(keepingCapacity: buffer.count < 32_768)
         scanPos = 0
       } else {
         buffer = Data(buffer[lineStart...])
@@ -175,6 +181,10 @@ final class PiProcess {
       }
     } else {
       scanPos = searchStart
+    }
+
+    if sawLarge {
+      malloc_zone_pressure_relief(nil, 0)
     }
 
     if !parsed.isEmpty {
@@ -199,10 +209,8 @@ final class PiProcess {
     if let cb { pending[id] = cb }
     guard var data = try? JSONSerialization.data(withJSONObject: c) else { return }
     data.append(0x0A)
-    let gen = generation
     procQueue.async { [weak self] in
       guard let self, self.proc != nil else { return }
-      _ = gen
       try? self.inPipe.fileHandleForWriting.write(contentsOf: data)
     }
   }

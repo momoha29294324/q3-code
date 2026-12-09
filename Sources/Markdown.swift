@@ -29,13 +29,20 @@ final class MDCache {
   private var codeCache: [String: AttributedString] = [:]
   private var order: [String] = []
 
+  func purge() {
+    blocksCache.removeAll(keepingCapacity: false)
+    inlineCache.removeAll(keepingCapacity: false)
+    codeCache.removeAll(keepingCapacity: false)
+    order.removeAll(keepingCapacity: false)
+  }
+
   func blocks(for text: String, cache: Bool = true) -> [MDBlock] {
     if let hit = blocksCache[text] { return hit }
     let parsed = Self.parse(text)
-    if cache && text.count < 80_000 {
+    if cache && text.count < 40_000 {
       blocksCache[text] = parsed
       order.append(text)
-      if order.count > 160 {
+      if order.count > 32 {
         let old = order.removeFirst()
         blocksCache.removeValue(forKey: old)
       }
@@ -56,8 +63,8 @@ final class MDCache {
         attr[run.range].foregroundColor = T.link
       }
     }
-    if cache {
-      if inlineCache.count > 500 { inlineCache.removeAll(keepingCapacity: true) }
+    if cache && text.count < 8_000 {
+      if inlineCache.count > 80 { inlineCache.removeAll(keepingCapacity: false) }
       inlineCache[text] = attr
     }
     return attr
@@ -67,8 +74,8 @@ final class MDCache {
     let key = lang + "\0" + code
     if let hit = codeCache[key] { return hit }
     let attr = Self.syntaxHighlight(code)
-    if cache && code.count < 30_000 {
-      if codeCache.count > 160 { codeCache.removeAll(keepingCapacity: true) }
+    if cache && code.count < 16_000 {
+      if codeCache.count > 28 { codeCache.removeAll(keepingCapacity: false) }
       codeCache[key] = attr
     }
     return attr
