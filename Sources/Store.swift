@@ -128,7 +128,6 @@ enum PaletteMode: Equatable {
   private struct Parked {
     var items: [Item] = []
     var context = 0
-    var thinking = "high"
     var cwd = ""
   }
   // Le fil en cours, mis de côté pendant qu'on en lit un autre ; Pi continue d'y écrire.
@@ -615,14 +614,12 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
     case user(String, [NSImage], Date)
     case assistant(thoughts: [String], texts: [String], calls: [Step], ts: Date, ctx: Int)
     case toolResult(id: String, detail: String, isError: Bool)
-    case thinkingLevel(String)
   }
 
-  // Un fil lu sur le disque : ses éléments, le contexte utilisé au dernier appel et son niveau de réflexion.
+  // Un fil lu sur le disque : ses éléments et le contexte utilisé au dernier appel.
   struct LoadedSession {
     var items: [Item]
     var context: Int
-    var thinking: String?
   }
 
   // Lecture mappée + streaming ligne par ligne : zéro pic Malloc Large, autoreleasepool sur chaque ligne.
@@ -683,8 +680,6 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
                 } else if role == "toolResult", let cid = m["toolCallId"] as? String {
                   compact = .toolResult(id: cid, detail: cap(text(of: m), limit: 24_000), isError: m["isError"] as? Bool ?? false)
                 }
-              } else if j["type"] as? String == "thinking_level_change", let l = j["thinkingLevel"] as? String {
-                compact = .thinkingLevel(l)
               }
               if let id {
                 byId[id] = (parent, compact)
@@ -720,12 +715,9 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
     var items: [Item] = []
     var turn: Turn?
     var context = 0
-    var thinking: String? = nil
     func flush() { if var t = turn { t.working = false; items.append(.turn(t)); turn = nil } }
     for m in active {
       switch m {
-      case .thinkingLevel(let l):
-        thinking = l
       case .user(let txt, let imgs, let ts):
         flush()
         items.append(.user(UUID(), txt, imgs, ts))
@@ -749,7 +741,7 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
       }
     }
     flush()
-    return LoadedSession(items: items, context: context, thinking: thinking)
+    return LoadedSession(items: items, context: context)
   }
 
   private func cacheSession(_ built: LoadedSession, for path: String, date: Date) {
@@ -817,14 +809,21 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
     }
   }
 
+  // `thinking` = le choix de l'utilisateur (le sélecteur). Il n'est jamais changé par la navigation et c'est
+  // toujours lui qui est appliqué : au prochain envoi (preparePi), ou au run en cours quand on le regarde.
+  // Ainsi l'effort affiché est l'effort réel (important pour les benchs).
   func setThinking(_ l: String) {
     thinking = l
-    // Appliqué à Pi au prochain envoi (preparePi). Pendant un run, tout de suite seulement si l'on regarde
-    // le fil en cours (sinon on changerait en douce la réflexion du travail en cours).
-    if working && liveShown {
-      liveThinking = l
-      pi.send(["type": "set_thinking_level", "level": l])
-    }
+    if working && liveShown { applyThinkingToLiveRun() }
+  }
+
+  // Applique le choix du sélecteur au run en cours (appelé quand on le regarde).
+  private func applyThinkingToLiveRun() {
+    guard working, !compacting, thinking != liveThinking else { return }
+    liveThinking = thinking
+    // Message pas encore parti : preparePi appliquera liveThinking juste avant l'envoi
+    // (Pi est peut-être encore sur un autre fil, on ne lui envoie rien maintenant).
+    if pendingRun == nil { pi.send(["type": "set_thinking_level", "level": thinking]) }
   }
 
   func newThread(cwd newCwd: String? = nil) {
@@ -855,7 +854,6 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
     if let cached = itemsCache[targetPath], cached.date == t.date {
       items = cached.session.items
       contextUsed = cached.session.context
-      if let l = cached.session.thinking { thinking = l }
       loadingThread = false
       scheduleMemoryTrim()
       return
@@ -870,7 +868,6 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
         self.cacheSession(built, for: targetPath, date: t.date)
         self.items = built.items
         self.contextUsed = built.context
-        if let l = built.thinking { self.thinking = l }
       }
       self.scheduleMemoryTrim()
     }
@@ -898,7 +895,7 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
     guard liveShown else { return }
     if working {
       flushStreamDeltas()
-      parked = Parked(items: items, context: contextUsed, thinking: thinking, cwd: cwd)
+      parked = Parked(items: items, context: contextUsed, cwd: cwd)
     }
     liveShown = false
   }
@@ -907,13 +904,14 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
     current = t
     items = parked.items
     contextUsed = parked.context
-    thinking = parked.thinking
     if !isAbli { cwd = parked.cwd }
     parked = Parked()
     liveShown = true
     loadingThread = false
     viewID &+= 1
     streamTick &+= 1
+    // Le sélecteur garde le choix de l'utilisateur ; s'il l'a changé ailleurs, on l'applique au run maintenant.
+    applyThinkingToLiveRun()
   }
 
   // Bouton « Voir » du bandeau : revenir au fil où Qwen travaille.
@@ -1324,8 +1322,11 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
       scheduleMemoryTrim()
     case "session_info_changed": loadThreads()
     case "thinking_level_changed":
-      if let l = e["level"] as? String {
-        if !working || liveShown { thinking = l } else { parked.thinking = l }
+      // Niveau réellement appliqué par Pi au run (il peut ramener un niveau non supporté au plus proche).
+      // Hors run, on l'ignore : le sélecteur garde le choix de l'utilisateur, appliqué au prochain envoi.
+      if let l = e["level"] as? String, working {
+        liveThinking = l
+        if liveShown { thinking = l }
       }
     default: break
     }
