@@ -1039,6 +1039,12 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
       showToast("Le fil est encore en cours de chargement")
       return false
     }
+    // Le premier message n'est pas encore parti (Qwen démarre) : Pi ne peut rien recevoir de plus pour l'instant.
+    // On refuse plutôt que de perdre le message ; le texte reste dans la zone de saisie.
+    if pendingRun != nil {
+      showToast("Qwen démarre — envoie ce message quand il aura commencé à répondre")
+      return false
+    }
 
     let imgAttachments = attachments.filter { $0.isImage && $0.data != nil }
     let fileAttachments = attachments.filter { !$0.isImage }
@@ -1066,7 +1072,11 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
     if working {
       // Fil en cours affiché : le message est glissé à Qwen (steer), comme avant.
       cmd["streamingBehavior"] = "steer"
-      pi.send(cmd)
+      pi.send(cmd) { [weak self] r in
+        if r["success"] as? Bool == false {
+          self?.showToast("Message non transmis à Qwen : " + (r["error"] as? String ?? "erreur"))
+        }
+      }
       return true
     }
 
