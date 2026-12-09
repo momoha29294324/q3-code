@@ -1,0 +1,54 @@
+import SwiftUI
+import AppKit
+
+extension Notification.Name {
+  static let toggleSidebar = Notification.Name("q3code.toggleSidebar")
+  static let toggleInfo = Notification.Name("q3code.toggleInfo")
+  static let toggleBrowser = Notification.Name("q3code.toggleBrowser")
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+  func applicationDidFinishLaunching(_ n: Notification) {
+    NSApp.setActivationPolicy(.regular)
+    NSApp.activate(ignoringOtherApps: true)
+    if let w = NSApp.windows.first {
+      w.titlebarAppearsTransparent = true
+      w.titleVisibility = .hidden
+      w.styleMask.insert(.fullSizeContentView)
+      w.backgroundColor = NSColor(red: 0.04, green: 0.04, blue: 0.04, alpha: 1)
+      w.isMovableByWindowBackground = true
+    }
+  }
+  func applicationShouldTerminateAfterLastWindowClosed(_ s: NSApplication) -> Bool { true }
+}
+
+@main struct Q3CodeApp: App {
+  @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
+  @State private var store = Store()
+
+  var body: some Scene {
+    WindowGroup("Q3 Code") {
+      MainView()
+        .environment(store)
+        .environment(store.monitor)
+        .frame(minWidth: 960, minHeight: 620)
+    }
+    .windowStyle(.hiddenTitleBar)
+    .commands {
+      CommandGroup(replacing: .newItem) {
+        Button("New thread…") { store.openNewThreadModal() }.keyboardShortcut("n", modifiers: .command)
+        Button("New thread (No project)") { store.startThreadInProject("") }.keyboardShortcut("n", modifiers: [.command, .option])
+        Button("New project folder…") { store.openCreateProjectModal(returnToNewThread: false) }.keyboardShortcut("n", modifiers: [.command, .shift])
+        Button("Command Palette…") { store.openCommandPalette() }.keyboardShortcut("k", modifiers: .command)
+        Button("Search threads") { store.focusSearchTick += 1 }.keyboardShortcut("f", modifiers: .command)
+        Divider()
+        Button("Toggle Sidebar") { NotificationCenter.default.post(name: .toggleSidebar, object: nil) }.keyboardShortcut("b", modifiers: .command)
+        Button("Toggle Info Card") { NotificationCenter.default.post(name: .toggleInfo, object: nil) }.keyboardShortcut("i", modifiers: .command)
+        Button("Toggle Remote Browser") { NotificationCenter.default.post(name: .toggleBrowser, object: nil) }.keyboardShortcut("b", modifiers: [.command, .shift])
+        Divider()
+        Button("Qwen4") { store.setMode("classic") }.keyboardShortcut("1", modifiers: [.command, .shift])
+        Button("Qwen4 abliterated") { store.setMode("abli") }.keyboardShortcut("2", modifiers: [.command, .shift])
+      }
+    }
+  }
+}
