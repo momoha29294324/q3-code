@@ -137,6 +137,7 @@ enum PaletteMode: Equatable {
   @ObservationIgnored private var piCwd = NSHomeDirectory() + "/Documents"
   @ObservationIgnored private var piSession: String? = nil   // fil chargé dans Pi (nil = session neuve ou inconnue)
   @ObservationIgnored private var piFresh = true              // Pi est sur une session neuve et vide
+  @ObservationIgnored private var compacting = false          // Pi compacte le fil en cours (working est vrai aussi)
 
   let monitor = QwenMonitor()
   @ObservationIgnored let autoSettleDays = 3.0
@@ -184,7 +185,7 @@ enum PaletteMode: Equatable {
     pi.onEvent = { [weak self] e in self?.handle(e) }
     pi.onExit = { [weak self] err in
       guard let self else { return }
-      if self.working {
+      if self.working && !self.compacting {
         self.flushStreamDeltas()
         self.mutateTurn { $0.working = false; $0.end = Date() }
       }
@@ -908,6 +909,7 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
   // Fin du run (normal, échec ou Pi arrêté). Le fil mis de côté est abandonné : le fichier de session fait foi.
   private func endRun() {
     working = false
+    compacting = false
     parked = Parked()
   }
 
@@ -995,6 +997,11 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
     // (/stop arrêterait Qwen en plein travail). Seul /new reste permis : il ouvre juste un fil neuf.
     if working && !liveShown && !(attachments.isEmpty && trimmed == "/new") {
       showToast("Qwen travaille sur un autre fil — attends ou arrête-le")
+      return false
+    }
+    // Pendant /compact, Pi est occupé : rien ne part, pas même dans ce fil.
+    if compacting && !(attachments.isEmpty && trimmed == "/new") {
+      showToast("Compactage en cours — attends la fin ou arrête-le")
       return false
     }
 
@@ -1107,22 +1114,36 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
 
   private func compactCurrent() {
     if working { showToast("Qwen travaille — compacte quand il aura fini"); return }
+    if loadingThread { showToast("Le fil est encore en cours de chargement"); return }
     guard let t = current else { showToast("Ouvre un fil avant de le compacter"); return }
+    // Pi est occupé pendant toute la compaction : mêmes règles que pendant un run
+    // (navigation libre, rien d'autre ne part, « Arrêter » l'interrompt).
+    livePath = t.path
+    liveTitle = t.title
+    liveShown = true
+    parked = Parked()
+    compacting = true
+    working = true
+    showToast("Compactage en cours…")
+    let finish: (Bool, String) -> Void = { [weak self] ok, msg in
+      guard let self, self.compacting else { return }
+      let shown = self.liveShown && self.current?.path == t.path
+      self.endRun()
+      self.showToast(msg)
+      // Relit le fil depuis le disque s'il est affiché (le résumé de compaction y a été ajouté).
+      if ok && shown {
+        self.itemsCache.removeValue(forKey: t.path)
+        self.loadReadOnly(t)
+      }
+    }
     preparePi(for: t, cwd: t.cwd, thinking: nil) { [weak self] ok, err in
       guard let self else { return }
-      guard ok else { self.showToast(err); return }
-      self.showToast("Compactage en cours…")
-      self.pi.send(["type": "compact"]) { [weak self] r in
-        guard let self else { return }
+      guard ok else { finish(false, err); return }
+      self.pi.send(["type": "compact"]) { r in
         if r["success"] as? Bool == false {
-          self.showToast("Échec du compactage : " + (r["error"] as? String ?? "erreur"))
-          return
-        }
-        self.showToast("Contexte compacté")
-        // Relit le fil depuis le disque s'il est toujours affiché
-        if self.current?.path == t.path && !self.working {
-          self.itemsCache.removeValue(forKey: t.path)
-          self.loadReadOnly(t)
+          finish(false, "Compactage non fait : " + (r["error"] as? String ?? "erreur"))
+        } else {
+          finish(true, "Contexte compacté")
         }
       }
     }
@@ -1229,6 +1250,8 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
         }
       }
     case "agent_settled":
+      // Une compaction n'est pas un run : sa fin arrive par la réponse à « compact », pas ici.
+      if compacting { return }
       flushStreamDeltas()
       if working { mutateTurn { $0.working = false; $0.end = Date() } }
       let shownAtEnd = working && liveShown
