@@ -16,6 +16,68 @@ func projectName(_ cwd: String) -> String {
     ? "No project" : (cwd as NSString).lastPathComponent
 }
 
+// Un texte très long dans UN seul Text devient un calque d'écran géant : au-delà de ~8 000 pt de haut
+// (16 384 px en Retina) il ne se dessine plus et la zone reste noire/vide. On le découpe donc en morceaux
+// d'au plus `maxLines` lignes / `maxChars` caractères, coupés à un retour à la ligne quand c'est possible.
+func textChunks(_ s: String, maxChars: Int = 1_500, maxLines: Int = 40) -> [String] {
+  if s.utf8.count <= maxChars {
+    var nl = 0
+    for b in s.utf8 where b == 0x0A { nl += 1 }
+    if nl < maxLines { return [s] }
+  }
+  var out: [String] = []
+  var cur: [Substring] = []
+  var curChars = 0
+  func emit() {
+    if !cur.isEmpty { out.append(cur.joined(separator: "\n")) }
+    cur.removeAll(keepingCapacity: true)
+    curChars = 0
+  }
+  for line in s.split(separator: "\n", omittingEmptySubsequences: false) {
+    var rest = line
+    // Ligne sans retour à la ligne plus longue qu'un morceau (code minifié…) : coupée net.
+    while rest.count > maxChars {
+      emit()
+      let cut = rest.index(rest.startIndex, offsetBy: maxChars)
+      out.append(String(rest[..<cut]))
+      rest = rest[cut...]
+    }
+    if !cur.isEmpty && (curChars + rest.count > maxChars || cur.count >= maxLines) { emit() }
+    cur.append(rest)
+    curChars += rest.count + 1
+  }
+  emit()
+  return out.isEmpty ? [""] : out
+}
+
+// Texte brut long, affiché en morceaux empilés (même rendu qu'un seul Text, sans limite de hauteur).
+struct LongText: View {
+  let text: String
+  var size: CGFloat = 14.5
+  var color: Color = T.text
+  var lineSpacing: CGFloat = 4
+  var design: Font.Design = .default
+
+  var body: some View {
+    let parts = textChunks(text)
+    if parts.count == 1 {
+      piece(parts[0])
+    } else {
+      VStack(alignment: .leading, spacing: lineSpacing) {
+        ForEach(parts.indices, id: \.self) { i in piece(parts[i]) }
+      }
+    }
+  }
+
+  private func piece(_ s: String) -> some View {
+    Text(s)
+      .font(.system(size: size, design: design))
+      .foregroundColor(color)
+      .lineSpacing(lineSpacing)
+      .fixedSize(horizontal: false, vertical: true)
+  }
+}
+
 func speedColor(_ v: Double) -> Color {
   v >= 70 ? Color(hex: 0x40F27F) : (v >= 50 ? Color(hex: 0xFFD93F) : (v > 0 ? Color(hex: 0xFF8040) : T.text.opacity(0.75)))
 }
@@ -1016,13 +1078,18 @@ struct ThoughtBlock: View, Equatable {
               .clipped()
               .mask(LinearGradient(colors: [.clear, .black, .black], startPoint: .top, endPoint: UnitPoint(x: 0.5, y: 0.35)))
               .transaction { $0.animation = nil }
+          } else if full {
+            // Réflexion entière : découpée en morceaux (une réflexion peut dépasser 100 000 caractères).
+            LongText(text: txt, size: 14.5, color: Color(hex: 0x9C9CA3), lineSpacing: 4)
+              .textSelection(.enabled)
           } else {
-            Text(txt)
+            // Repliée : 6 lignes ; inutile de mettre en page tout le texte pour ça.
+            Text(txt.count > 1_200 ? String(txt.prefix(1_200)) : txt)
               .font(.system(size: 14.5))
               .foregroundColor(Color(hex: 0x9C9CA3))
               .lineSpacing(4)
               .textSelection(.enabled)
-              .lineLimit(full ? nil : 6)
+              .lineLimit(6)
               .fixedSize(horizontal: false, vertical: true)
           }
 
@@ -1136,9 +1203,7 @@ struct StepRow: View, Equatable {
             .padding(.horizontal, 10).padding(.top, 7)
 
             ScrollView {
-              Text(st.detail)
-                .font(.system(size: 13, design: .monospaced))
-                .foregroundColor(st.isError ? T.error.opacity(0.9) : T.textSecondary)
+              LongText(text: st.detail, size: 13, color: st.isError ? T.error.opacity(0.9) : T.textSecondary, lineSpacing: 0, design: .monospaced)
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 10).padding(.bottom, 9)
@@ -1217,7 +1282,9 @@ struct TurnView: View, Equatable {
           HStack(alignment: .top, spacing: 10) {
             RoundedRectangle(cornerRadius: 1).fill(T.borderStrong.opacity(0.75)).frame(width: 2)
               .padding(.leading, 12).padding(.vertical, 2)
-            LazyVStack(alignment: .leading, spacing: 4) {
+            // Pile simple (pas paresseuse) : une liste paresseuse dans la liste du fil laissait des trous
+            // vides pendant le défilement automatique (« juste une barre verticale »).
+            VStack(alignment: .leading, spacing: 4) {
               ForEach(t.steps) { StepRow(st: $0).equatable() }
             }
           }
@@ -2174,211 +2241,26 @@ struct ChatHeader: View {
   }
 }
 
-// ---------- Contrôleur natif AppKit du défilement du fil ----------
-// - Suit automatiquement le bas par défaut pendant le streaming (scroll direct NSScrollView, 0 lag)
-// - Dès que l'utilisateur scrolle vers le haut (geste scrollWheel deltaY > 0 ou liveScroll montant),
-//   coupe immédiatement autoFollow et ne touche plus JAMAIS à la position de défilement
-// - Rallume autoFollow uniquement quand l'utilisateur revient à <= 30 px du bas ou clique « Scroll to end ».
-@MainActor final class ChatScrollController {
-  weak var scrollView: NSScrollView?
-  var autoFollow = true
-  private var isLiveScrolling = false
-  private var lastLiveDist: CGFloat = 0
-  private var showButton = false
-  var onShowButtonChange: ((Bool) -> Void)?
-
-  private var observers: [NSObjectProtocol] = []
-  private var wheelMonitor: Any?
-
-  func attach(to sv: NSScrollView) {
-    if scrollView === sv { return }
-    detach()
-    scrollView = sv
-    if sv.hasVerticalScroller { sv.hasVerticalScroller = false }
-    if sv.hasHorizontalScroller { sv.hasHorizontalScroller = false }
-    if sv.scrollerStyle != .overlay { sv.scrollerStyle = .overlay }
-    sv.verticalScroller?.alphaValue = 0
-    sv.horizontalScroller?.alphaValue = 0
-    sv.contentView.postsBoundsChangedNotifications = true
-
-    let nc = NotificationCenter.default
-    observers.append(nc.addObserver(forName: NSScrollView.willStartLiveScrollNotification, object: sv, queue: .main) { [weak self] _ in
-      Task { @MainActor in
-        guard let self, let sv = self.scrollView else { return }
-        self.isLiveScrolling = true
-        self.lastLiveDist = self.distanceFromBottom(sv)
-      }
-    })
-    observers.append(nc.addObserver(forName: NSScrollView.didLiveScrollNotification, object: sv, queue: .main) { [weak self] _ in
-      Task { @MainActor in self?.handleUserScrollProgress() }
-    })
-    observers.append(nc.addObserver(forName: NSScrollView.didEndLiveScrollNotification, object: sv, queue: .main) { [weak self] _ in
-      Task { @MainActor in
-        guard let self, let sv = self.scrollView else { return }
-        self.isLiveScrolling = false
-        let dist = self.distanceFromBottom(sv)
-        if dist <= 30 { self.autoFollow = true }
-        self.syncButton(dist: dist)
-      }
-    })
-    observers.append(nc.addObserver(forName: NSView.boundsDidChangeNotification, object: sv.contentView, queue: .main) { [weak self] _ in
-      Task { @MainActor in
-        guard let self, self.isLiveScrolling else { return }
-        self.handleUserScrollProgress()
-      }
-    })
-
-    // Détection instantanée du geste molette/trackpad AVANT même le premier frame de scroll
-    wheelMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] ev in
-      guard let self, let sv = self.scrollView, ev.window === sv.window else { return ev }
-      let pt = sv.convert(ev.locationInWindow, from: nil)
-      guard sv.bounds.contains(pt) else { return ev }
-      if ev.scrollingDeltaY > 0.5 {
-        // Utilisateur remonte dans le fil -> coupe le suivi sur-le-champ !
-        if self.autoFollow {
-          self.autoFollow = false
-          self.syncButton(dist: max(31, self.distanceFromBottom(sv)))
-        }
-      } else if ev.scrollingDeltaY < -0.5 {
-        // Utilisateur redescend -> vérifier sur la frame suivante s'il a atteint le bas (<= 30 px)
-        DispatchQueue.main.async { [weak self] in
-          guard let self, let sv = self.scrollView else { return }
-          let dist = self.distanceFromBottom(sv)
-          if dist <= 30 {
-            self.autoFollow = true
-            self.syncButton(dist: dist)
-          } else {
-            self.syncButton(dist: dist)
-          }
-        }
-      }
-      return ev
-    }
-  }
-
-  func detach() {
-    for o in observers { NotificationCenter.default.removeObserver(o) }
-    observers.removeAll()
-    if let m = wheelMonitor { NSEvent.removeMonitor(m); wheelMonitor = nil }
-    scrollView = nil
-  }
-
-  deinit {
-    for o in observers { NotificationCenter.default.removeObserver(o) }
-    if let m = wheelMonitor { NSEvent.removeMonitor(m) }
-  }
-
-  private func distanceFromBottom(_ sv: NSScrollView) -> CGFloat {
-    guard let doc = sv.documentView else { return 0 }
-    let visH = sv.contentView.bounds.height
-    let docH = doc.frame.height
-    if docH <= visH + 1 { return 0 }
-    if doc.isFlipped {
-      return max(0, (docH - visH) - sv.contentView.bounds.origin.y)
-    } else {
-      return max(0, sv.contentView.bounds.origin.y)
-    }
-  }
-
-  private func handleUserScrollProgress() {
-    guard let sv = scrollView else { return }
-    let dist = distanceFromBottom(sv)
-    if dist > lastLiveDist + 1.5 {
-      autoFollow = false
-    } else if dist <= 30 {
-      autoFollow = true
-    }
-    lastLiveDist = dist
-    syncButton(dist: dist)
-  }
-
-  private func syncButton(dist: CGFloat) {
-    let next = !autoFollow && dist > 30
-    if next != showButton {
-      showButton = next
-      onShowButtonChange?(next)
-    }
-  }
-
-  func scrollToBottomIfFollowing() {
-    guard autoFollow && !isLiveScrolling, scrollView != nil else { return }
-    DispatchQueue.main.async { [weak self] in
-      guard let self, self.autoFollow && !self.isLiveScrolling, let sv = self.scrollView, let doc = sv.documentView else { return }
-      let visH = sv.contentView.bounds.height
-      let docH = doc.frame.height
-      guard docH > visH else { return }
-      let targetY: CGFloat = doc.isFlipped ? max(0, docH - visH) : 0
-      if abs(sv.contentView.bounds.origin.y - targetY) > 1 {
-        sv.contentView.scroll(to: NSPoint(x: 0, y: targetY))
-        sv.reflectScrolledClipView(sv.contentView)
-      }
-    }
-  }
-
-  func forceScrollToBottom() {
-    autoFollow = true
-    syncButton(dist: 0)
-    DispatchQueue.main.async { [weak self] in
-      guard let self, let sv = self.scrollView, let doc = sv.documentView else { return }
-      let visH = sv.contentView.bounds.height
-      let docH = doc.frame.height
-      guard docH > visH else { return }
-      let targetY: CGFloat = doc.isFlipped ? max(0, docH - visH) : 0
-      sv.contentView.scroll(to: NSPoint(x: 0, y: targetY))
-      sv.reflectScrolledClipView(sv.contentView)
-    }
-  }
+// ---------- Suivi du bas du fil (défilement SwiftUI standard) ----------
+// Remplace l'ancien contrôleur AppKit qui déplaçait la vue de défilement « par-dessous » SwiftUI :
+// avec les listes paresseuses, la position poussée au-delà du contenu réel laissait le fil tout noir
+// pendant que Qwen écrivait. Ici tout passe par SwiftUI :
+// - suit le bas tant que l'on y est (≤ 40 pt) ;
+// - dès que l'utilisateur remonte, ne touche plus à la position ; « Scroll to end » pour revenir.
+struct ChatScrollMetrics: Equatable {
+  var offsetY: CGFloat
+  var distBottom: CGFloat
 }
 
-private final class ChatScrollAnchorNSView: NSView {
-  weak var controller: ChatScrollController?
-  override func viewDidMoveToWindow() {
-    super.viewDidMoveToWindow()
-    if window != nil { bindEnclosing() }
-    else { controller?.detach() }
-  }
-  override func viewDidMoveToSuperview() {
-    super.viewDidMoveToSuperview()
-    if superview != nil { bindEnclosing() }
-  }
-  func bindEnclosing() {
-    var cur: NSView? = superview
-    while let v = cur {
-      if let sv = v as? NSScrollView {
-        controller?.attach(to: sv)
-        return
-      }
-      cur = v.superview
-    }
-    DispatchQueue.main.async { [weak self] in
-      var c: NSView? = self?.superview
-      while let v = c {
-        if let sv = v as? NSScrollView { self?.controller?.attach(to: sv); return }
-        c = v.superview
-      }
-    }
-  }
-}
-
-struct ChatScrollBridge: NSViewRepresentable {
-  let controller: ChatScrollController
-  func makeNSView(context: Context) -> NSView {
-    let v = ChatScrollAnchorNSView()
-    v.controller = controller
-    return v
-  }
-  func updateNSView(_ nsView: NSView, context: Context) {
-    (nsView as? ChatScrollAnchorNSView)?.controller = controller
-  }
-}
-
-// ---------- Zone de conversation isolée (zéro flash d'accueil, suivi de défilement 100% fidèle au geste) ----------
+// ---------- Zone de conversation ----------
 struct ChatArea: View {
   @Environment(Store.self) var s
   let width: CGFloat
   let onComposerFrame: (CGRect) -> Void
-  @State private var scrollCtrl = ChatScrollController()
+  @State private var follow = true
+  @State private var userScrolling = false
   @State private var showScrollToEnd = false
+  private let bottomID = "chat-bottom"
 
   var body: some View {
     let pad: CGFloat = width < 680 ? 20 : 36
@@ -2432,87 +2314,81 @@ struct ChatArea: View {
       .frame(maxWidth: .infinity)
     } else {
       VStack(spacing: 0) {
-        ZStack(alignment: .bottom) {
-          ScrollView {
-            let lastId = s.items.last?.id
-            LazyVStack(alignment: .leading, spacing: 26) {
-              ForEach(s.items) { it in
-                switch it {
-                case .user(_, let txt, let imgs, _):
-                  HStack {
-                    Spacer(minLength: width < 680 ? 36 : 110)
-                    VStack(alignment: .trailing, spacing: 8) {
-                      if !imgs.isEmpty {
-                        HStack(spacing: 6) {
-                          ForEach(Array(imgs.enumerated()), id: \.offset) { _, img in
-                            Image(nsImage: img)
-                              .resizable().aspectRatio(contentMode: .fill)
-                              .frame(width: 96, height: 96)
-                              .clipShape(RoundedRectangle(cornerRadius: 12))
-                              .overlay(RoundedRectangle(cornerRadius: 12).stroke(T.borderStrong, lineWidth: 1))
-                          }
-                        }
-                      }
-                      if !txt.isEmpty {
-                        Text(txt)
-                          .font(.system(size: 15.5))
-                          .foregroundColor(T.text)
-                          .lineSpacing(4.5)
-                          .textSelection(.enabled)
-                          .padding(.horizontal, 16).padding(.vertical, 11)
-                          .background(RoundedRectangle(cornerRadius: 18).fill(T.message))
-                          .overlay(RoundedRectangle(cornerRadius: 18).stroke(T.border, lineWidth: 0.75))
-                      }
-                    }
+        ScrollViewReader { proxy in
+          ZStack(alignment: .bottom) {
+            ScrollView {
+              let lastId = s.items.last?.id
+              // Pile simple : ~70 éléments au plus dans les plus gros fils ; une liste paresseuse estimait mal
+              // les hauteurs pendant que le dernier tour grandissait (zones vides / noires).
+              VStack(alignment: .leading, spacing: 26) {
+                ForEach(s.items) { it in
+                  switch it {
+                  case .user(_, let txt, let imgs, _):
+                    UserBubble(txt: txt, imgs: imgs, narrow: width < 680)
+                  case .turn(let t):
+                    TurnView(t: t, isLast: it.id == lastId).equatable()
                   }
-                case .turn(let t):
-                  TurnView(t: t, isLast: it.id == lastId).equatable()
                 }
+                Color.clear.frame(height: 18).id(bottomID)
               }
-              Color.clear.frame(height: 18)
+              .frame(maxWidth: 780)
+              .padding(.horizontal, pad)
+              .padding(.top, 18)
+              .frame(maxWidth: .infinity)
             }
-            .frame(maxWidth: 780)
-            .padding(.horizontal, pad)
-            .padding(.top, 18)
-            .frame(maxWidth: .infinity)
-            .background(ChatScrollBridge(controller: scrollCtrl).allowsHitTesting(false))
-          }
-          .scrollIndicators(.never)
-          .onAppear {
-            scrollCtrl.onShowButtonChange = { show in showScrollToEnd = show }
-            scrollCtrl.forceScrollToBottom()
-          }
-          .onChange(of: s.current?.path) { _, _ in
-            scrollCtrl.forceScrollToBottom()
-          }
-          .onChange(of: s.working) { _, isWorking in
-            if isWorking { scrollCtrl.forceScrollToBottom() }
-          }
-          .onChange(of: s.items.count) { _, _ in
-            scrollCtrl.scrollToBottomIfFollowing()
-          }
-          .onChange(of: s.streamTick) { _, _ in
-            scrollCtrl.scrollToBottomIfFollowing()
-          }
+            // Un défilement neuf à chaque changement de fil : aucune position héritée du fil précédent.
+            .id(s.viewID)
+            .defaultScrollAnchor(.bottom, for: .initialOffset)
+            .scrollIndicators(.never)
+            .onScrollGeometryChange(for: ChatScrollMetrics.self) { g in
+              let maxOffset = g.contentSize.height + g.contentInsets.top + g.contentInsets.bottom - g.containerSize.height
+              let offset = g.contentOffset.y + g.contentInsets.top
+              return ChatScrollMetrics(offsetY: offset, distBottom: max(0, maxOffset - offset))
+            } action: { old, new in
+              updateFollow(old, new)
+            }
+            .onScrollPhaseChange { _, phase in
+              userScrolling = (phase == .tracking || phase == .interacting || phase == .decelerating)
+            }
+            .onAppear {
+              follow = true
+              showScrollToEnd = false
+              stickToBottom(proxy)
+            }
+            .onChange(of: s.viewID) { _, _ in
+              follow = true
+              showScrollToEnd = false
+              stickToBottom(proxy)
+            }
+            .onChange(of: s.working) { _, isWorking in
+              if isWorking && s.liveShown { follow = true }
+              stickToBottom(proxy)
+            }
+            .onChange(of: s.items.count) { _, _ in stickToBottom(proxy) }
+            .onChange(of: s.streamTick) { _, _ in stickToBottom(proxy) }
 
-          if showScrollToEnd && !s.items.isEmpty {
-            Button(action: { scrollCtrl.forceScrollToBottom() }) {
-              HStack(spacing: 6) {
-                Image(systemName: "chevron.down")
-                  .font(.system(size: 11, weight: .semibold))
-                Text("Scroll to end")
-                  .font(.system(size: 12.5, weight: .medium))
+            if showScrollToEnd && !s.items.isEmpty {
+              Button(action: {
+                follow = true
+                withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(bottomID, anchor: .bottom) }
+              }) {
+                HStack(spacing: 6) {
+                  Image(systemName: "chevron.down")
+                    .font(.system(size: 11, weight: .semibold))
+                  Text("Scroll to end")
+                    .font(.system(size: 12.5, weight: .medium))
+                }
+                .foregroundColor(T.textSecondary)
+                .padding(.horizontal, 12).padding(.vertical, 7)
+                .background(Capsule().fill(T.surfaceRaised))
+                .overlay(Capsule().stroke(T.borderStrong, lineWidth: 1))
+                .shadow(color: .black.opacity(0.5), radius: 10, y: 3)
               }
-              .foregroundColor(T.textSecondary)
-              .padding(.horizontal, 12).padding(.vertical, 7)
-              .background(Capsule().fill(T.surfaceRaised))
-              .overlay(Capsule().stroke(T.borderStrong, lineWidth: 1))
-              .shadow(color: .black.opacity(0.5), radius: 10, y: 3)
+              .buttonStyle(.plain)
+              .pointerStyle(.link)
+              .padding(.bottom, 12)
+              .transition(.opacity.combined(with: .scale(scale: 0.94)))
             }
-            .buttonStyle(.plain)
-            .pointerStyle(.link)
-            .padding(.bottom, 12)
-            .transition(.opacity.combined(with: .scale(scale: 0.94)))
           }
         }
 
@@ -2521,6 +2397,58 @@ struct ChatArea: View {
           .padding(.horizontal, pad)
           .padding(.top, 6)
           .padding(.bottom, 16)
+      }
+    }
+  }
+
+  // Colle au bas si l'on suit l'écriture (jamais pendant un geste de défilement de l'utilisateur).
+  private func stickToBottom(_ proxy: ScrollViewProxy) {
+    guard follow, !userScrolling else { return }
+    proxy.scrollTo(bottomID, anchor: .bottom)
+  }
+
+  private func updateFollow(_ old: ChatScrollMetrics, _ new: ChatScrollMetrics) {
+    if new.distBottom <= 40 {
+      if !follow { follow = true }
+    } else if new.offsetY < old.offsetY - 1 {
+      // Le contenu est remonté : c'est l'utilisateur (le suivi automatique ne fait que descendre).
+      if follow { follow = false }
+    }
+    let show = !follow && new.distBottom > 40
+    if show != showScrollToEnd {
+      withAnimation(.easeOut(duration: 0.15)) { showScrollToEnd = show }
+    }
+  }
+}
+
+// Bulle du message de Mohamed (texte découpé en morceaux s'il est très long).
+struct UserBubble: View {
+  let txt: String
+  let imgs: [NSImage]
+  let narrow: Bool
+
+  var body: some View {
+    HStack {
+      Spacer(minLength: narrow ? 36 : 110)
+      VStack(alignment: .trailing, spacing: 8) {
+        if !imgs.isEmpty {
+          HStack(spacing: 6) {
+            ForEach(Array(imgs.enumerated()), id: \.offset) { _, img in
+              Image(nsImage: img)
+                .resizable().aspectRatio(contentMode: .fill)
+                .frame(width: 96, height: 96)
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(T.borderStrong, lineWidth: 1))
+            }
+          }
+        }
+        if !txt.isEmpty {
+          LongText(text: txt, size: 15.5, color: T.text, lineSpacing: 4.5)
+            .textSelection(.enabled)
+            .padding(.horizontal, 16).padding(.vertical, 11)
+            .background(RoundedRectangle(cornerRadius: 18).fill(T.message))
+            .overlay(RoundedRectangle(cornerRadius: 18).stroke(T.border, lineWidth: 0.75))
+        }
       }
     }
   }

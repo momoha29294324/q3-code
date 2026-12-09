@@ -239,7 +239,7 @@ final class MDCache {
     if let hit = codeCache[key] { return hit }
     let attr = Self.syntaxHighlight(code)
     if cache && code.count < 16_000 {
-      if codeCache.count > 28 { codeCache.removeAll(keepingCapacity: false) }
+      if codeCache.count > 120 { codeCache.removeAll(keepingCapacity: false) }
       codeCache[key] = attr
     }
     return attr
@@ -466,10 +466,17 @@ struct CodeBlockView: View {
       Rectangle().fill(T.border).frame(height: 1)
 
       ScrollView(.horizontal) {
-        Text(MDCache.shared.highlight(code, lang: lang, cache: !streaming))
-          .lineSpacing(5)
-          .padding(.horizontal, 15).padding(.vertical, 13)
-          .frame(maxWidth: .infinity, alignment: .leading)
+        // Découpé par paquets de lignes : un long fichier dans un seul Text ne se dessinerait plus.
+        let parts = textChunks(code, maxChars: 6_000, maxLines: 120)
+        VStack(alignment: .leading, spacing: 5) {
+          ForEach(parts.indices, id: \.self) { i in
+            Text(MDCache.shared.highlight(parts[i], lang: lang, cache: !streaming))
+              .lineSpacing(5)
+              .fixedSize(horizontal: false, vertical: true)
+          }
+        }
+        .padding(.horizontal, 15).padding(.vertical, 13)
+        .frame(maxWidth: .infinity, alignment: .leading)
       }
       .scrollIndicators(.never)
     }
@@ -593,11 +600,8 @@ struct MarkdownView: View, Equatable {
           StaticMarkdownView(text: stable, fontSize: fontSize, isMuted: isMuted).equatable()
         }
         if !tail.isEmpty {
-          Text(tail)
-            .font(.system(size: fontSize))
-            .foregroundColor(textColor)
-            .lineSpacing(6.5)
-            .fixedSize(horizontal: false, vertical: true)
+          // La fin en cours peut être un bloc de code entier (des milliers de lignes) : découpée en morceaux.
+          LongText(text: tail, size: fontSize, color: textColor, lineSpacing: 6.5)
         }
       }
     } else {
