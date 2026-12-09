@@ -5,3 +5,4 @@ Q3Code
 QwenStudio
 backup-*/
 *.log
+.bugs-local.md
