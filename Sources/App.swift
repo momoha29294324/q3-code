@@ -11,7 +11,19 @@ extension Notification.Name {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
   weak var store: Store?
+  private var signalSources: [DispatchSourceSignal] = []
   func applicationDidFinishLaunching(_ n: Notification) {
+    // SIGTERM / SIGINT / SIGHUP (pkill, fermeture de session) : même nettoyage qu'un Quitter normal (Pi + VM allumée par l'appli).
+    for sig in [SIGTERM, SIGINT, SIGHUP] {
+      signal(sig, SIG_IGN)
+      let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+      src.setEventHandler { [weak self] in
+        MainActor.assumeIsolated { self?.store?.handleAppWillTerminate() }
+        exit(0)
+      }
+      src.resume()
+      signalSources.append(src)
+    }
     URLCache.shared.memoryCapacity = 0
     URLCache.shared.diskCapacity = 0
     NSApp.setActivationPolicy(.regular)

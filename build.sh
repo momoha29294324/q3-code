@@ -7,6 +7,9 @@ echo "Compiling Q3 Code..."
 swiftc -O -swift-version 5 -parse-as-library Sources/*.swift -o Q3Code
 
 APP="$HOME/Applications/Q3 Code.app"
+# Quitter proprement d'abord (arrêt de Pi et de la VM si l'appli l'a allumée), pkill seulement en dernier recours
+osascript -e 'tell application "Q3 Code" to quit' >/dev/null 2>&1 || true
+for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -f "Q3 Code.app/Contents/MacOS/Q3Code" >/dev/null || break; sleep 0.3; done
 pkill -f "Q3 Code.app/Contents/MacOS/Q3Code" 2>/dev/null || true
 sleep 0.3
 

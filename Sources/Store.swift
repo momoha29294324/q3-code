@@ -131,7 +131,11 @@ enum PaletteMode: Equatable {
   @ObservationIgnored private var pendingTextDelta = ""
   @ObservationIgnored private var pendingThinkingDelta = ""
   @ObservationIgnored private var flushScheduled = false
-  @ObservationIgnored private var startedVMByApp = false
+  // Gardé sur le disque : si l'appli est tuée (pkill, plantage) alors qu'elle avait allumé la VM, on l'éteint au lancement suivant.
+  @ObservationIgnored private var startedVMByApp: Bool {
+    get { UserDefaults.standard.bool(forKey: "vmStartedByApp") }
+    set { UserDefaults.standard.set(newValue, forKey: "vmStartedByApp") }
+  }
 
   var isAbli: Bool { mode == "abli" }
   var sessionsDir: String { NSHomeDirectory() + "/.pi/agent/sessions" }
@@ -163,6 +167,8 @@ enum PaletteMode: Equatable {
     }
     loadThreads()
     startPi(cwd: cwd)
+    // L'appli démarre toujours en classic : une VM laissée allumée par une session précédente de Q3 Code est éteinte.
+    stopVMIfStartedByApp()
   }
 
   func showToast(_ msg: String) {
