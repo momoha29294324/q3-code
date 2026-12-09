@@ -36,7 +36,15 @@ final class MDCache {
   private var chunksCache: [String: [MDChunk]] = [:]
   private var inlineCache: [String: AttributedString] = [:]
   private var codeCache: [String: AttributedString] = [:]
+  private var pieceCache: [String: [CodePiece]] = [:]
+  private var pieceCacheChars = 0
   private var order: [String] = []
+
+  // Morceau d'un bloc de code prêt à afficher (voir codePieces).
+  enum CodePiece {
+    case lines(AttributedString)      // plusieurs lignes normales, dans un seul Text
+    case wide([AttributedString])     // UNE ligne très longue, en segments posés côte à côte
+  }
 
   // Couleurs éditoriales façon T3 Code
   static let bodyTextColor = Color(hex: 0xD4D4D8)
@@ -48,7 +56,82 @@ final class MDCache {
     chunksCache.removeAll(keepingCapacity: false)
     inlineCache.removeAll(keepingCapacity: false)
     codeCache.removeAll(keepingCapacity: false)
+    pieceCache.removeAll(keepingCapacity: false)
+    pieceCacheChars = 0
     order.removeAll(keepingCapacity: false)
+  }
+
+  // Bloc de code découpé pour l'affichage, calculé une seule fois par bloc :
+  // 1. coloré EN ENTIER (un commentaire ou une docstring sur plusieurs lignes reste juste) ;
+  // 2. coupé ensuite aux fins de ligne, en paquets d'au plus `maxLines` lignes / `maxChars` caractères
+  //    (un seul Text trop haut ne se dessine plus) ;
+  // 3. une ligne de plus de `wideChars` caractères (code minifié) n'est PAS coupée en deux lignes :
+  //    elle devient une rangée de segments posés côte à côte (police à chasse fixe = raccord invisible),
+  //    sans calque trop large.
+  func codePieces(_ code: String, lang: String, maxLines: Int = 120, maxChars: Int = 6_000, wideChars: Int = 800) -> [CodePiece] {
+    let key = lang + "\0" + code
+    if let hit = pieceCache[key] { return hit }
+    let full = highlight(code, lang: lang, cache: false)
+    let chars = full.characters
+
+    // Lignes : plage (sans le retour à la ligne) + longueur en caractères.
+    var lines: [(Range<AttributedString.Index>, Int)] = []
+    var start = chars.startIndex
+    var len = 0
+    var i = chars.startIndex
+    while i < chars.endIndex {
+      if chars[i].isNewline {
+        lines.append((start..<i, len))
+        i = chars.index(after: i)
+        start = i
+        len = 0
+      } else {
+        len += 1
+        i = chars.index(after: i)
+      }
+    }
+    lines.append((start..<chars.endIndex, len))
+
+    var out: [CodePiece] = []
+    var gStart: AttributedString.Index? = nil
+    var gEnd = chars.startIndex
+    var gLines = 0
+    var gChars = 0
+    func flush() {
+      if let s = gStart { out.append(.lines(AttributedString(full[s..<gEnd]))) }
+      gStart = nil
+      gLines = 0
+      gChars = 0
+    }
+    for (r, n) in lines {
+      if n > wideChars {
+        flush()
+        var segs: [AttributedString] = []
+        var a = r.lowerBound
+        while a < r.upperBound {
+          let b = chars.index(a, offsetBy: wideChars, limitedBy: r.upperBound) ?? r.upperBound
+          segs.append(AttributedString(full[a..<b]))
+          a = b
+        }
+        out.append(.wide(segs))
+        continue
+      }
+      if gStart != nil && (gLines >= maxLines || gChars + n > maxChars) { flush() }
+      if gStart == nil { gStart = r.lowerBound }
+      gEnd = r.upperBound
+      gLines += 1
+      gChars += n + 1
+    }
+    flush()
+
+    // Cache borné en taille totale (un gros fichier ne doit pas tout garder en mémoire).
+    if pieceCacheChars + code.count > 600_000 {
+      pieceCache.removeAll(keepingCapacity: false)
+      pieceCacheChars = 0
+    }
+    pieceCache[key] = out
+    pieceCacheChars += code.count
+    return out
   }
 
   func chunks(for text: String, fontSize: CGFloat, muted: Bool, cache: Bool = true) -> [MDChunk] {
@@ -466,13 +549,20 @@ struct CodeBlockView: View {
       Rectangle().fill(T.border).frame(height: 1)
 
       ScrollView(.horizontal) {
-        // Découpé par paquets de lignes : un long fichier dans un seul Text ne se dessinerait plus.
-        let parts = textChunks(code, maxChars: 6_000, maxLines: 120)
+        // Coloré en entier puis découpé aux fins de ligne (voir MDCache.codePieces).
+        let pieces = MDCache.shared.codePieces(code, lang: lang)
         VStack(alignment: .leading, spacing: 5) {
-          ForEach(parts.indices, id: \.self) { i in
-            Text(MDCache.shared.highlight(parts[i], lang: lang, cache: !streaming))
-              .lineSpacing(5)
-              .fixedSize(horizontal: false, vertical: true)
+          ForEach(pieces.indices, id: \.self) { i in
+            switch pieces[i] {
+            case .lines(let attr):
+              Text(attr)
+                .lineSpacing(5)
+                .fixedSize(horizontal: false, vertical: true)
+            case .wide(let segs):
+              HStack(alignment: .firstTextBaseline, spacing: 0) {
+                ForEach(segs.indices, id: \.self) { j in Text(segs[j]).fixedSize() }
+              }
+            }
           }
         }
         .padding(.horizontal, 15).padding(.vertical, 13)
