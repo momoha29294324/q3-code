@@ -23,7 +23,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
   }
   func applicationDidResignActive(_ n: Notification) {
-    malloc_zone_pressure_relief(nil, 0)
+    DispatchQueue.global(qos: .utility).async { malloc_zone_pressure_relief(nil, 0) }
   }
   func applicationShouldTerminateAfterLastWindowClosed(_ s: NSApplication) -> Bool { true }
 }

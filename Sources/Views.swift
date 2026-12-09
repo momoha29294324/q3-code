@@ -1055,8 +1055,8 @@ struct StepRow: View, Equatable {
     if st.kind == "thought" {
       ThoughtBlock(st: st).equatable()
     } else if st.kind == "note" {
-      MarkdownView(text: st.title, fontSize: 15, textColor: T.text.opacity(0.92)).equatable()
-        .padding(.horizontal, 6).padding(.vertical, 4)
+      MarkdownView(text: st.title, fontSize: 14.5, textColor: Color(hex: 0xA8A8B0)).equatable()
+        .padding(.horizontal, 8).padding(.vertical, 4)
     } else {
       VStack(alignment: .leading, spacing: 6) {
         HStack(spacing: 10) {
@@ -1125,7 +1125,7 @@ struct StepRow: View, Equatable {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 10).padding(.bottom, 9)
             }
-            .hideScrollbars()
+            .scrollIndicators(.never)
             .frame(maxHeight: 240)
           }
           .background(RoundedRectangle(cornerRadius: 8).fill(T.codeBg))
@@ -1175,7 +1175,7 @@ struct TurnView: View, Equatable {
     lhs.t == rhs.t && lhs.isLast == rhs.isLast
   }
 
-  var open: Bool { collapsed.map { !$0 } ?? (t.working || isLast) }
+  var open: Bool { collapsed.map { !$0 } ?? (t.working || t.answer.isEmpty) }
   var secs: Int { max(0, Int((t.end ?? Date()).timeIntervalSince(t.start))) }
 
   var body: some View {
@@ -1196,9 +1196,14 @@ struct TurnView: View, Equatable {
         Rectangle().fill(T.border).frame(height: 1)
 
         if open {
-          VStack(alignment: .leading, spacing: 3) {
-            ForEach(t.steps) { StepRow(st: $0).equatable() }
+          HStack(alignment: .top, spacing: 10) {
+            RoundedRectangle(cornerRadius: 1).fill(T.borderStrong.opacity(0.75)).frame(width: 2)
+              .padding(.leading, 12).padding(.vertical, 2)
+            LazyVStack(alignment: .leading, spacing: 4) {
+              ForEach(t.steps) { StepRow(st: $0).equatable() }
+            }
           }
+          .padding(.bottom, 4)
         }
         if t.working && t.steps.isEmpty {
           HStack(spacing: 11) {
@@ -1210,9 +1215,10 @@ struct TurnView: View, Equatable {
       }
 
       if !t.answer.isEmpty {
-        MarkdownView(text: t.answer, fontSize: 15.5, textColor: T.text, streaming: t.working)
+        MarkdownView(text: t.answer, fontSize: 15.5, textColor: MDCache.bodyTextColor, streaming: t.working)
           .equatable()
           .padding(.horizontal, 6)
+          .padding(.top, t.steps.isEmpty ? 0 : 8)
 
         if !t.working {
           HStack(spacing: 10) {
@@ -2158,8 +2164,9 @@ struct ChatArea: View {
         ScrollViewReader { proxy in
           ZStack(alignment: .bottom) {
             ScrollView {
+              let lastId = s.items.last?.id
               LazyVStack(alignment: .leading, spacing: 26) {
-                ForEach(Array(s.items.enumerated()), id: \.element.id) { i, it in
+                ForEach(s.items) { it in
                   switch it {
                   case .user(_, let txt, let imgs, _):
                     HStack {
@@ -2189,7 +2196,7 @@ struct ChatArea: View {
                       }
                     }
                   case .turn(let t):
-                    TurnView(t: t, isLast: i == s.items.count - 1).equatable()
+                    TurnView(t: t, isLast: it.id == lastId).equatable()
                   }
                 }
                 Color.clear.frame(height: 18).id("bottom")
@@ -2219,18 +2226,22 @@ struct ChatArea: View {
                 pinnedToBottom = true
                 withAnimation(.easeOut(duration: 0.16)) { proxy.scrollTo("bottom", anchor: .bottom) }
               }) {
-                Image(systemName: "arrow.down")
-                  .font(.system(size: 13.5, weight: .semibold))
-                  .foregroundColor(T.text)
-                  .frame(width: 34, height: 34)
-                  .background(Circle().fill(T.surfaceRaised))
-                  .overlay(Circle().stroke(T.borderStrong, lineWidth: 1))
-                  .shadow(color: .black.opacity(0.45), radius: 10, y: 3)
+                HStack(spacing: 6) {
+                  Image(systemName: "chevron.down")
+                    .font(.system(size: 11, weight: .semibold))
+                  Text("Scroll to end")
+                    .font(.system(size: 12.5, weight: .medium))
+                }
+                .foregroundColor(T.textSecondary)
+                .padding(.horizontal, 12).padding(.vertical, 7)
+                .background(Capsule().fill(T.surfaceRaised))
+                .overlay(Capsule().stroke(T.borderStrong, lineWidth: 1))
+                .shadow(color: .black.opacity(0.5), radius: 10, y: 3)
               }
               .buttonStyle(.plain)
               .pointerStyle(.link)
               .padding(.bottom, 12)
-              .transition(.opacity.combined(with: .scale(scale: 0.92)))
+              .transition(.opacity.combined(with: .scale(scale: 0.94)))
             }
           }
         }

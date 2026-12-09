@@ -1,13 +1,15 @@
 import SwiftUI
 import AppKit
 
-// Rendu Markdown natif rapide avec cache (blocs de code colorés + copier, titres, listes, citations, tableaux).
+// Rendu Markdown natif rapide façon T3 Code :
+// hiérarchie typographique calme (corps #D6D6DA, gras & titres #FAFAFA, code inline en pilule aérée,
+// chemins locaux cliquables, blocs de code colorés + Copier, listes imbriquées, citations et tableaux).
 enum MDBlock: Identifiable {
   case paragraph(Int, String)
   case heading(Int, Int, String)
   case code(Int, String, String)
   case bullet(Int, [(Int, String)])
-  case ordered(Int, [(String, String)])
+  case ordered(Int, [(String, String, [(Int, String)])])
   case quote(Int, String)
   case table(Int, [String], [[String]])
   case rule(Int)
@@ -28,6 +30,12 @@ final class MDCache {
   private var inlineCache: [String: AttributedString] = [:]
   private var codeCache: [String: AttributedString] = [:]
   private var order: [String] = []
+
+  // Couleurs éditoriales façon T3 Code
+  static let bodyTextColor = Color(hex: 0xD4D4D8)
+  static let strongTextColor = Color(hex: 0xFAFAFA)
+  static let codePillBg = Color(hex: 0x1E1E22)
+  static let codePillFg = Color(hex: 0xE6E6EB)
 
   func purge() {
     blocksCache.removeAll(keepingCapacity: false)
@@ -50,24 +58,72 @@ final class MDCache {
     return parsed
   }
 
-  func inline(_ text: String, cache: Bool = true) -> AttributedString {
-    if let hit = inlineCache[text] { return hit }
-    var attr = (try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(text)
+  private static let localPathRegex = try? NSRegularExpression(
+    pattern: "(?<![A-Za-z0-9_/:])(/Users/[^\\s`\"'()\\[\\],;]+)"
+  )
+
+  func inline(_ text: String, baseColor: Color = MDCache.bodyTextColor, cache: Bool = true) -> AttributedString {
+    let cacheKey = text
+    if let hit = inlineCache[cacheKey] { return hit }
+
+    // Rend les chemins locaux nus (/Users/...) cliquables en lien file:// avec nom court
+    let prepared = Self.autolinkLocalPaths(text)
+    var attr = (try? AttributedString(markdown: prepared, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(text)
+
+    // Passe 1 : styliser gras, italique, code inline et liens
+    var codeRanges: [Range<AttributedString.Index>] = []
     for run in attr.runs {
-      if run.inlinePresentationIntent?.contains(.code) == true {
-        attr[run.range].font = .system(size: 14, design: .monospaced)
-        attr[run.range].foregroundColor = Color(hex: 0xE2E2E8)
-        attr[run.range].backgroundColor = Color(hex: 0x1E1E22)
+      if let intent = run.inlinePresentationIntent {
+        if intent.contains(.code) {
+          attr[run.range].font = .system(size: 13.5, design: .monospaced)
+          attr[run.range].foregroundColor = Self.codePillFg
+          attr[run.range].backgroundColor = Self.codePillBg
+          codeRanges.append(run.range)
+        }
+        if intent.contains(.stronglyEmphasized) {
+          attr[run.range].foregroundColor = Self.strongTextColor
+        }
       }
       if run.link != nil {
         attr[run.range].foregroundColor = T.link
       }
     }
+
+    // Passe 2 : ajoute de fines marges intérieures (\u{2009}) autour des pilules `code` pour le rendu aéré T3
+    for r in codeRanges.reversed() {
+      var pad = AttributedString("\u{2009}")
+      pad.font = .system(size: 13.5, design: .monospaced)
+      pad.backgroundColor = Self.codePillBg
+      attr.insert(pad, at: r.upperBound)
+      attr.insert(pad, at: r.lowerBound)
+    }
+
     if cache && text.count < 8_000 {
       if inlineCache.count > 80 { inlineCache.removeAll(keepingCapacity: false) }
-      inlineCache[text] = attr
+      inlineCache[cacheKey] = attr
     }
     return attr
+  }
+
+  private static func autolinkLocalPaths(_ s: String) -> String {
+    guard s.contains("/Users/"), !s.contains("](file://"), let rx = localPathRegex else { return s }
+    let ns = s as NSString
+    let matches = rx.matches(in: s, range: NSRange(location: 0, length: ns.length))
+    guard !matches.isEmpty else { return s }
+    var out = s
+    for m in matches.reversed() {
+      guard let range = Range(m.range(at: 1), in: out) else { continue }
+      // Ne pas toucher si déjà dans un backtick
+      let before = out[..<range.lowerBound]
+      if before.filter({ $0 == "`" }).count % 2 == 1 { continue }
+      let path = String(out[range])
+      let cleanPath = path.trimmingCharacters(in: CharacterSet(charactersIn: ".,:;!?"))
+      let name = (cleanPath as NSString).lastPathComponent
+      let encoded = cleanPath.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? cleanPath
+      let suffix = String(path.dropFirst(cleanPath.count))
+      out.replaceSubrange(range, with: "[\(name)](file://\(encoded))\(suffix)")
+    }
+    return out
   }
 
   func highlight(_ code: String, lang: String, cache: Bool = true) -> AttributedString {
@@ -163,11 +219,32 @@ final class MDCache {
         continue
       }
 
+      // Liste numérotée avec support des sous-puces imbriquées (comme dans T3 Code)
       if isOrderedLine(line) != nil {
-        var items: [(String, String)] = []
-        while i < lines.count, let o = isOrderedLine(lines[i]) {
-          items.append(o)
-          i += 1
+        var items: [(String, String, [(Int, String)])] = []
+        while i < lines.count {
+          if let o = isOrderedLine(lines[i]) {
+            var subs: [(Int, String)] = []
+            i += 1
+            while i < lines.count {
+              if lines[i].trimmingCharacters(in: .whitespaces).isEmpty {
+                if i + 1 < lines.count && (isBulletLine(lines[i + 1]) != nil || isOrderedLine(lines[i + 1]) != nil) {
+                  i += 1
+                  continue
+                }
+                break
+              }
+              if let sub = isBulletLine(lines[i]) {
+                subs.append(sub)
+                i += 1
+              } else {
+                break
+              }
+            }
+            items.append((o.0, o.1, subs))
+          } else {
+            break
+          }
         }
         out.append(.ordered(nextId(), items))
         continue
@@ -278,23 +355,22 @@ struct CodeBlockView: View {
           DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
         }
       }
-      .padding(.horizontal, 12).padding(.vertical, 7)
+      .padding(.horizontal, 13).padding(.vertical, 8)
       .background(T.codeHeader)
 
       Rectangle().fill(T.border).frame(height: 1)
 
       ScrollView(.horizontal) {
         Text(MDCache.shared.highlight(code, lang: lang, cache: !streaming))
-          .lineSpacing(4.5)
-          .textSelection(.enabled)
-          .padding(.horizontal, 14).padding(.vertical, 12)
+          .lineSpacing(5)
+          .padding(.horizontal, 15).padding(.vertical, 13)
           .frame(maxWidth: .infinity, alignment: .leading)
       }
-      .hideScrollbars()
+      .scrollIndicators(.never)
     }
     .background(T.codeBg)
-    .clipShape(RoundedRectangle(cornerRadius: 10))
-    .overlay(RoundedRectangle(cornerRadius: 10).stroke(T.border, lineWidth: 1))
+    .clipShape(RoundedRectangle(cornerRadius: 11))
+    .overlay(RoundedRectangle(cornerRadius: 11).stroke(T.border, lineWidth: 1))
     .padding(.vertical, 4)
   }
 }
@@ -302,7 +378,7 @@ struct CodeBlockView: View {
 struct MarkdownView: View, Equatable {
   let text: String
   var fontSize: CGFloat = 15.5
-  var textColor: Color = T.text
+  var textColor: Color = MDCache.bodyTextColor
   var streaming = false
 
   static func == (lhs: MarkdownView, rhs: MarkdownView) -> Bool {
@@ -312,89 +388,106 @@ struct MarkdownView: View, Equatable {
   var body: some View {
     let cache = !streaming
     let blocks = MDCache.shared.blocks(for: text, cache: cache)
-    VStack(alignment: .leading, spacing: 10) {
+    VStack(alignment: .leading, spacing: 14) {
       ForEach(blocks) { block in
         switch block {
         case .paragraph(_, let p):
-          Text(MDCache.shared.inline(p, cache: cache))
+          Text(MDCache.shared.inline(p, baseColor: textColor, cache: cache))
             .font(.system(size: fontSize))
             .foregroundColor(textColor)
-            .lineSpacing(5)
-            .textSelection(.enabled)
+            .lineSpacing(6.5)
             .fixedSize(horizontal: false, vertical: true)
 
         case .heading(_, let lvl, let h):
           let sz: CGFloat = lvl == 1 ? 21 : (lvl == 2 ? 18 : (lvl == 3 ? 16.5 : 15.5))
-          Text(MDCache.shared.inline(h, cache: cache))
+          Text(MDCache.shared.inline(h, baseColor: MDCache.strongTextColor, cache: cache))
             .font(.system(size: sz, weight: .semibold))
-            .foregroundColor(T.text)
-            .padding(.top, lvl <= 2 ? 6 : 3)
-            .textSelection(.enabled)
+            .foregroundColor(MDCache.strongTextColor)
+            .padding(.top, lvl <= 2 ? 10 : 6)
             .fixedSize(horizontal: false, vertical: true)
 
         case .code(_, let lang, let code):
           CodeBlockView(lang: lang, code: code, streaming: streaming)
 
         case .bullet(_, let items):
-          VStack(alignment: .leading, spacing: 5) {
+          VStack(alignment: .leading, spacing: 9) {
             ForEach(Array(items.enumerated()), id: \.offset) { _, it in
-              HStack(alignment: .top, spacing: 9) {
+              HStack(alignment: .top, spacing: 10) {
                 Text(it.0 == 0 ? "•" : "◦")
-                  .font(.system(size: fontSize, weight: .semibold))
+                  .font(.system(size: fontSize - 1, weight: .bold))
                   .foregroundColor(T.muted)
                   .frame(width: 12, alignment: .center)
-                Text(MDCache.shared.inline(it.1, cache: cache))
+                  .padding(.top, 1)
+                Text(MDCache.shared.inline(it.1, baseColor: textColor, cache: cache))
                   .font(.system(size: fontSize))
                   .foregroundColor(textColor)
-                  .lineSpacing(4.5)
-                  .textSelection(.enabled)
+                  .lineSpacing(6)
                   .fixedSize(horizontal: false, vertical: true)
               }
-              .padding(.leading, CGFloat(it.0) * 16 + 4)
+              .padding(.leading, CGFloat(it.0) * 18 + 6)
             }
           }
 
         case .ordered(_, let items):
-          VStack(alignment: .leading, spacing: 5) {
+          VStack(alignment: .leading, spacing: 12) {
             ForEach(Array(items.enumerated()), id: \.offset) { _, it in
-              HStack(alignment: .top, spacing: 8) {
-                Text(it.0)
-                  .font(.system(size: fontSize - 0.5, weight: .medium).monospacedDigit())
-                  .foregroundColor(T.muted)
-                  .frame(minWidth: 22, alignment: .trailing)
-                Text(MDCache.shared.inline(it.1, cache: cache))
-                  .font(.system(size: fontSize))
-                  .foregroundColor(textColor)
-                  .lineSpacing(4.5)
-                  .textSelection(.enabled)
-                  .fixedSize(horizontal: false, vertical: true)
+              VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .top, spacing: 9) {
+                  Text(it.0)
+                    .font(.system(size: fontSize - 0.5, weight: .medium).monospacedDigit())
+                    .foregroundColor(T.sideMuted)
+                    .frame(minWidth: 22, alignment: .trailing)
+                    .padding(.top, 0.5)
+                  Text(MDCache.shared.inline(it.1, baseColor: textColor, cache: cache))
+                    .font(.system(size: fontSize))
+                    .foregroundColor(textColor)
+                    .lineSpacing(6)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+                if !it.2.isEmpty {
+                  VStack(alignment: .leading, spacing: 7) {
+                    ForEach(Array(it.2.enumerated()), id: \.offset) { _, sub in
+                      HStack(alignment: .top, spacing: 9) {
+                        Text("•")
+                          .font(.system(size: fontSize - 1, weight: .bold))
+                          .foregroundColor(T.muted)
+                          .frame(width: 12, alignment: .center)
+                          .padding(.top, 1)
+                        Text(MDCache.shared.inline(sub.1, baseColor: textColor, cache: cache))
+                          .font(.system(size: fontSize))
+                          .foregroundColor(textColor)
+                          .lineSpacing(6)
+                          .fixedSize(horizontal: false, vertical: true)
+                      }
+                      .padding(.leading, 32 + CGFloat(sub.0) * 16)
+                    }
+                  }
+                }
               }
-              .padding(.leading, 2)
             }
           }
 
         case .quote(_, let q):
-          HStack(alignment: .top, spacing: 12) {
-            RoundedRectangle(cornerRadius: 1).fill(T.borderStrong).frame(width: 2.5)
-            Text(MDCache.shared.inline(q, cache: cache))
+          HStack(alignment: .top, spacing: 13) {
+            RoundedRectangle(cornerRadius: 1.5).fill(T.borderStrong).frame(width: 3)
+            Text(MDCache.shared.inline(q, baseColor: T.sideMuted, cache: cache))
               .font(.system(size: fontSize - 0.5))
-              .foregroundColor(T.textSecondary)
-              .lineSpacing(4.5)
-              .textSelection(.enabled)
+              .foregroundColor(T.sideMuted)
+              .lineSpacing(6)
               .fixedSize(horizontal: false, vertical: true)
           }
-          .padding(.vertical, 2)
+          .padding(.vertical, 3)
 
         case .table(_, let headers, let rows):
           ScrollView(.horizontal) {
             VStack(alignment: .leading, spacing: 0) {
               HStack(spacing: 0) {
                 ForEach(Array(headers.enumerated()), id: \.offset) { c, h in
-                  Text(MDCache.shared.inline(h, cache: cache))
+                  Text(MDCache.shared.inline(h, baseColor: MDCache.strongTextColor, cache: cache))
                     .font(.system(size: 14, weight: .semibold))
-                    .foregroundColor(T.text)
-                    .padding(.horizontal, 12).padding(.vertical, 8)
-                    .frame(minWidth: 110, alignment: .leading)
+                    .foregroundColor(MDCache.strongTextColor)
+                    .padding(.horizontal, 13).padding(.vertical, 9)
+                    .frame(minWidth: 115, alignment: .leading)
                   if c < headers.count - 1 { Rectangle().fill(T.border).frame(width: 1) }
                 }
               }
@@ -403,11 +496,11 @@ struct MarkdownView: View, Equatable {
                 Rectangle().fill(T.border).frame(height: 1)
                 HStack(spacing: 0) {
                   ForEach(0..<headers.count, id: \.self) { c in
-                    Text(MDCache.shared.inline(c < row.count ? row[c] : "", cache: cache))
+                    Text(MDCache.shared.inline(c < row.count ? row[c] : "", baseColor: textColor, cache: cache))
                       .font(.system(size: 14))
-                      .foregroundColor(T.textSecondary)
-                      .padding(.horizontal, 12).padding(.vertical, 7)
-                      .frame(minWidth: 110, alignment: .leading)
+                      .foregroundColor(textColor)
+                      .padding(.horizontal, 13).padding(.vertical, 8)
+                      .frame(minWidth: 115, alignment: .leading)
                     if c < headers.count - 1 { Rectangle().fill(T.border).frame(width: 1) }
                   }
                 }
@@ -415,16 +508,17 @@ struct MarkdownView: View, Equatable {
               }
             }
             .background(T.codeBg)
-            .clipShape(RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).stroke(T.border, lineWidth: 1))
+            .clipShape(RoundedRectangle(cornerRadius: 9))
+            .overlay(RoundedRectangle(cornerRadius: 9).stroke(T.border, lineWidth: 1))
           }
-          .hideScrollbars()
+          .scrollIndicators(.never)
           .padding(.vertical, 4)
 
         case .rule:
-          Rectangle().fill(T.border).frame(height: 1).padding(.vertical, 4)
+          Rectangle().fill(T.border).frame(height: 1).padding(.vertical, 6)
         }
       }
     }
+    .textSelection(.enabled)
   }
 }

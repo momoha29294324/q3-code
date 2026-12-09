@@ -124,7 +124,8 @@ enum PaletteMode: Equatable {
   @ObservationIgnored private var toastWork: DispatchWorkItem?
   @ObservationIgnored private var itemsCache: [String: (date: Date, items: [Item])] = [:]
   @ObservationIgnored private var cacheOrder: [String] = []
-  @ObservationIgnored private let maxCachedThreads = 4
+  @ObservationIgnored private let maxCachedThreads = 3
+  @ObservationIgnored private var trimWork: DispatchWorkItem?
   @ObservationIgnored private var pendingTextDelta = ""
   @ObservationIgnored private var pendingThinkingDelta = ""
   @ObservationIgnored private var flushScheduled = false
@@ -303,7 +304,7 @@ enum PaletteMode: Equatable {
     itemsCache.removeAll(keepingCapacity: false)
     cacheOrder.removeAll(keepingCapacity: false)
     MDCache.shared.purge()
-    malloc_zone_pressure_relief(nil, 0)
+    scheduleMemoryTrim()
     startPi(cwd: cwd)
     if isAbli { DispatchQueue.main.asyncAfter(deadline: .now() + 4) { self.loadThreads() } }
     else { loadThreads() }
@@ -597,6 +598,12 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
   }
 
   private func cacheItems(_ built: [Item], for path: String, date: Date) {
+    // Ne garde pas en cache les très gros fils (> 60 messages) : leur lecture disque mappée ne prend que ~3 ms.
+    guard built.count <= 60 else {
+      itemsCache.removeValue(forKey: path)
+      cacheOrder.removeAll { $0 == path }
+      return
+    }
     itemsCache[path] = (date, built)
     cacheOrder.removeAll { $0 == path }
     cacheOrder.append(path)
@@ -604,6 +611,15 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
       let oldest = cacheOrder.removeFirst()
       itemsCache.removeValue(forKey: oldest)
     }
+  }
+
+  private func scheduleMemoryTrim() {
+    trimWork?.cancel()
+    let w = DispatchWorkItem {
+      malloc_zone_pressure_relief(nil, 0)
+    }
+    trimWork = w
+    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.2, execute: w)
   }
 
   func startPi(cwd: String, then: (() -> Void)? = nil) {
@@ -668,6 +684,7 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
     if let cached = itemsCache[targetPath], cached.date == t.date {
       items = cached.items
       loadingThread = false
+      scheduleMemoryTrim()
     } else if !isAbli {
       // 2. Lecture locale mappée directe sur disque (~2 ms) sans jamais afficher l'écran d'accueil
       loadingThread = true
@@ -680,7 +697,7 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
             self.items = built
             self.loadingThread = false
           }
-          malloc_zone_pressure_relief(nil, 0)
+          self.scheduleMemoryTrim()
         }
       }
     } else {
@@ -959,7 +976,7 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
           }
         }
       }
-      malloc_zone_pressure_relief(nil, 0)
+      scheduleMemoryTrim()
     case "session_info_changed": loadThreads()
     case "thinking_level_changed": if let l = e["level"] as? String { thinking = l }
     default: break
