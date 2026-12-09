@@ -1090,25 +1090,31 @@ struct ThreadRow: View {
 // ---------- Réflexion visible en clair ----------
 struct ThoughtBlock: View, Equatable {
   let st: Step
-  @State private var full = false
+  // Choix explicite de l'utilisateur (nil = comportement par défaut : déplié pendant l'écriture, replié après).
+  // Un choix fait pendant l'écriture est gardé quand la réflexion se termine.
+  @State private var userExpanded: Bool? = nil
 
   static func == (lhs: ThoughtBlock, rhs: ThoughtBlock) -> Bool {
     lhs.st == rhs.st
   }
 
+  private var expanded: Bool { userExpanded ?? st.running }
+
+  // Même nettoyage pendant et après l'écriture (pas de saut de mise en page à la fin) :
+  // blancs du début retirés, triples retours à la ligne ramenés à deux ; la fin n'est retirée qu'une fois finie.
   private var displayText: String {
-    if st.running {
-      // Seulement la fin : le bloc est de hauteur fixe et collé en bas, le début coupé est caché (pas de saut de mise en page)
-      let s = st.detail
-      if s.count > 2400 { return String(s.suffix(2400)) }
-      return s
-    }
-    let raw = st.detail.trimmingCharacters(in: .whitespacesAndNewlines)
-    return raw.replacingOccurrences(of: "\n\n\n", with: "\n\n")
+    var s = st.detail
+    if let f = s.first, f.isWhitespace { s = String(s.drop(while: { $0.isWhitespace })) }
+    if s.contains("\n\n\n") { s = s.replacingOccurrences(of: "\n\n\n", with: "\n\n") }
+    if !st.running { s = s.trimmingCharacters(in: .whitespacesAndNewlines) }
+    return s
   }
 
-  private var isLong: Bool {
-    !st.running && (st.detail.count > 360 || st.detail.filter({ $0 == "\n" }).count > 6)
+  private func isLong(_ txt: String) -> Bool {
+    if txt.utf8.count > 360 { return true }
+    var nl = 0
+    for b in txt.utf8 where b == 0x0A { nl += 1; if nl > 6 { return true } }
+    return false
   }
 
   var body: some View {
@@ -1123,25 +1129,19 @@ struct ThoughtBlock: View, Equatable {
         if txt.isEmpty {
           Text("Thinking…").font(.system(size: 14.5)).foregroundColor(T.muted)
         } else {
-          if st.running {
-            // Pendant la réflexion : fenêtre fixe de ~7 lignes, ancrée en bas, fondu en haut.
-            // Le texte s'ajoute en bas et remonte ; la coupe du début reste hors champ, donc rien ne « twitch ».
-            Text(txt)
-              .font(.system(size: 14.5))
-              .foregroundColor(Color(hex: 0x9C9CA3))
-              .lineSpacing(4)
-              .fixedSize(horizontal: false, vertical: true)
-              .frame(maxWidth: .infinity, minHeight: 0, maxHeight: 150, alignment: .bottomLeading)
-              .clipped()
-              .mask(LinearGradient(colors: [.clear, .black, .black], startPoint: .top, endPoint: UnitPoint(x: 0.5, y: 0.35)))
-              .transaction { $0.animation = nil }
-          } else if full {
-            // Réflexion entière : découpée en morceaux (une réflexion peut dépasser 100 000 caractères).
-            LongText(text: txt, size: 14.5, color: Color(hex: 0x9C9CA3), lineSpacing: 4)
-              .textSelection(.enabled)
+          if expanded {
+            // Réflexion ENTIÈRE, découpée en morceaux (elle peut dépasser 100 000 caractères).
+            // Pendant l'écriture, le texte s'ajoute en bas et le haut déjà écrit ne bouge jamais.
+            if st.running {
+              LongText(text: txt, size: 14.5, color: Color(hex: 0x9C9CA3), lineSpacing: 4)
+                .transaction { $0.animation = nil }
+            } else {
+              LongText(text: txt, size: 14.5, color: Color(hex: 0x9C9CA3), lineSpacing: 4)
+                .textSelection(.enabled)
+            }
           } else {
             // Repliée : 6 lignes ; inutile de mettre en page tout le texte pour ça.
-            Text(txt.count > 1_200 ? String(txt.prefix(1_200)) : txt)
+            Text(txt.utf8.count > 1_200 ? String(txt.prefix(1_200)) : txt)
               .font(.system(size: 14.5))
               .foregroundColor(Color(hex: 0x9C9CA3))
               .lineSpacing(4)
@@ -1150,16 +1150,19 @@ struct ThoughtBlock: View, Equatable {
               .fixedSize(horizontal: false, vertical: true)
           }
 
-          if isLong {
+          if isLong(txt) {
             HStack(spacing: 4) {
-              Text(full ? "Réduire" : "Afficher tout")
-              Image(systemName: full ? "chevron.up" : "chevron.down").font(.system(size: 10, weight: .semibold))
+              Text(expanded ? "Réduire" : "Afficher tout")
+              Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.system(size: 10, weight: .semibold))
             }
             .font(.system(size: 13, weight: .medium))
             .foregroundColor(T.link)
             .padding(.top, 1)
             .pointerStyle(.link)
-            .onTapGesture { withAnimation(.easeOut(duration: 0.14)) { full.toggle() } }
+            .onTapGesture {
+              let next = !expanded
+              withAnimation(.easeOut(duration: 0.14)) { userExpanded = next }
+            }
           }
         }
       }
