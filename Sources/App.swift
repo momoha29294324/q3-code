@@ -19,7 +19,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       w.titleVisibility = .hidden
       w.styleMask.insert(.fullSizeContentView)
       w.backgroundColor = NSColor(red: 0.04, green: 0.04, blue: 0.04, alpha: 1)
-      w.isMovableByWindowBackground = true
+      w.isMovableByWindowBackground = false
     }
   }
   func applicationDidResignActive(_ n: Notification) {
