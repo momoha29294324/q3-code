@@ -117,6 +117,27 @@ enum PaletteMode: Equatable {
   // Monotonique : incrémenté uniquement quand le texte du dernier tour grandit (pour l'auto-scroll fluide).
   var streamTick = 0
 
+  // ---------- Un seul Pi ; le fil où il travaille peut être différent du fil affiché ----------
+  // Ouvrir un fil ne touche JAMAIS à Pi : c'est une simple lecture du fichier de session.
+  // Pi ne change de fil (switch_session, new_session ou relance dans un autre dossier) qu'au moment
+  // d'envoyer un message, quand il est libre. Ainsi, naviguer pendant que Qwen travaille ne coupe rien.
+  var livePath: String? = nil   // fichier de session du fil où Pi travaille (nil tant que Pi ne l'a pas créé)
+  var liveTitle = ""            // titre de ce fil, pour le bandeau « Qwen travaille sur… »
+  var liveShown = true          // true = le fil affiché est celui où Pi travaille (ses événements vont dans items)
+  var viewID = 0                // change à chaque changement de fil affiché
+  private struct Parked {
+    var items: [Item] = []
+    var context = 0
+    var thinking = "high"
+    var cwd = ""
+  }
+  // Le fil en cours, mis de côté pendant qu'on en lit un autre ; Pi continue d'y écrire.
+  @ObservationIgnored private var parked = Parked()
+  @ObservationIgnored private var liveThinking = "high"
+  @ObservationIgnored private var piCwd = NSHomeDirectory() + "/Documents"
+  @ObservationIgnored private var piSession: String? = nil   // fil chargé dans Pi (nil = session neuve ou inconnue)
+  @ObservationIgnored private var piFresh = true              // Pi est sur une session neuve et vide
+
   let monitor = QwenMonitor()
   @ObservationIgnored let autoSettleDays = 3.0
   @ObservationIgnored let vmPi = "limactl list --format '{{.Status}}' qwen-sandbox 2>/dev/null | grep -q Running || limactl start qwen-sandbox --tty=false >/dev/null 2>&1; exec limactl shell qwen-sandbox -- sudo -u agent -H bash -lc 'cd ~/projets && exec ~/.local/bin/pi --mode rpc'"
@@ -124,7 +145,7 @@ enum PaletteMode: Equatable {
   @ObservationIgnored let pi = PiProcess()
   @ObservationIgnored private let ioQueue = DispatchQueue(label: "local.q3code.threads", qos: .userInitiated)
   @ObservationIgnored private var toastWork: DispatchWorkItem?
-  @ObservationIgnored private var itemsCache: [String: (date: Date, items: [Item])] = [:]
+  @ObservationIgnored private var itemsCache: [String: (date: Date, session: LoadedSession)] = [:]
   @ObservationIgnored private var cacheOrder: [String] = []
   @ObservationIgnored private let maxCachedThreads = 3
   @ObservationIgnored private var trimWork: DispatchWorkItem?
@@ -162,11 +183,18 @@ enum PaletteMode: Equatable {
     slashCommands = Self.builtInCommands
     pi.onEvent = { [weak self] e in self?.handle(e) }
     pi.onExit = { [weak self] err in
-      self?.working = false
-      self?.piError = err.isEmpty ? "Pi s'est arrêté." : err
+      guard let self else { return }
+      if self.working {
+        self.flushStreamDeltas()
+        self.mutateTurn { $0.working = false; $0.end = Date() }
+      }
+      self.endRun()
+      self.piSession = nil
+      self.piFresh = false
+      self.piError = err.isEmpty ? "Pi s'est arrêté." : err
     }
     loadThreads()
-    startPi(cwd: cwd)
+    startPi(cwd: cwd, readThinking: true)
     // L'appli démarre toujours en classic : une VM laissée allumée par une session précédente de Q3 Code est éteinte.
     stopVMIfStartedByApp()
   }
@@ -243,13 +271,7 @@ enum PaletteMode: Equatable {
     projectFilter = p
     if isAbli { return }
     let target = (p == nil || p == "") ? NSHomeDirectory() + "/Documents" : p!
-    if startFreshThread {
-      current = nil
-      loadingThread = false
-      items = []
-      contextUsed = 0
-      if target != cwd { startPi(cwd: target) } else { pi.send(["type": "new_session"]) }
-    }
+    if startFreshThread { showDraft(cwd: target) }
   }
 
   func startThreadInProject(_ p: String) {
@@ -257,15 +279,22 @@ enum PaletteMode: Equatable {
     let isNoProject = p.isEmpty
     let target = isNoProject ? NSHomeDirectory() + "/Documents" : p
     if !isNoProject { addProject(target) }
+    showDraft(cwd: target)
+  }
+
+  // Affiche un fil neuf (brouillon) sans toucher à Pi : il sera préparé au premier envoi.
+  private func showDraft(cwd target: String) {
+    parkLiveIfShown()
     current = nil
     loadingThread = false
     items = []
     contextUsed = 0
-    if target != cwd { startPi(cwd: target) } else { pi.send(["type": "new_session"]) }
+    if !isAbli { cwd = target }
+    viewID &+= 1
   }
 
   func isSettled(_ t: ThreadInfo) -> Bool {
-    if working && current?.path == t.path { return false }
+    if working && livePath == t.path { return false }
     if let v = settledMap[t.path] {
       if v < 0 { return false }
       return t.date.timeIntervalSince1970 <= v + 2
@@ -290,25 +319,28 @@ enum PaletteMode: Equatable {
           self.threads[idx] = updated
           if self.current?.path == t.path { self.current = updated }
         }
+        if self.livePath == t.path { self.liveTitle = name }
         self.showToast("Fil renommé")
       }
     }
-    if current?.path == t.path {
-      apply()
-    } else {
-      let prev = current
-      pi.send(["type": "switch_session", "sessionPath": t.path]) { [weak self] _ in
-        apply()
-        if let prev { self?.pi.send(["type": "switch_session", "sessionPath": prev.path]) }
-      }
+    // Le fil est déjà chargé dans Pi (y compris le fil en cours) : on renomme directement.
+    if t.path == piSession { apply(); return }
+    // Sinon il faudrait faire changer Pi de fil, ce qui couperait son travail.
+    if working { showToast("Qwen travaille : renomme ce fil quand il aura fini"); return }
+    preparePi(for: t, cwd: t.cwd, thinking: nil) { [weak self] ok, err in
+      if ok { apply() } else { self?.showToast(err) }
     }
   }
 
   // ---------- modèle / serveur Qwen ----------
   func setMode(_ m: String) {
     guard m != mode else { return }
+    // Changer de modèle relance Pi : interdit pendant qu'il travaille.
+    if working { showToast("Qwen travaille — arrête-le avant de changer de modèle"); return }
     mode = m
     current = nil; loadingThread = false; items = []; threads = []; contextUsed = 0
+    livePath = nil
+    viewID &+= 1
     itemsCache.removeAll(keepingCapacity: false)
     cacheOrder.removeAll(keepingCapacity: false)
     MDCache.shared.purge()
@@ -430,8 +462,8 @@ enum PaletteMode: Equatable {
   }
 
   // ---------- fils (sessions Pi) ----------
-  func loadThreads() {
-    if isAbli { loadVMThreads(); return }
+  func loadThreads(then: (() -> Void)? = nil) {
+    if isAbli { loadVMThreads(then: then); return }
     let dirRoot = sessionsDir
     ioQueue.async { [weak self] in
       let fm = FileManager.default
@@ -464,11 +496,12 @@ enum PaletteMode: Equatable {
       DispatchQueue.main.async {
         guard let self, !self.isAbli else { return }
         if self.threads != out { self.threads = out }
+        then?()
       }
     }
   }
 
-  func loadVMThreads() {
+  func loadVMThreads(then: (() -> Void)? = nil) {
     let py = """
 import json,glob,os
 for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
@@ -494,6 +527,38 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
         return ThreadInfo(path: p, cwd: j["cwd"] as? String ?? "", title: j["title"] as? String ?? "", date: Date(timeIntervalSince1970: j["mtime"] as? Double ?? 0))
       }.sorted { $0.date > $1.date }
       if self.threads != parsed { self.threads = parsed }
+      then?()
+    }
+  }
+
+  // Comme shell(), mais ne garde que la sortie standard (les avertissements de limactl vont ailleurs).
+  static func shellData(_ cmd: String, done: @escaping (Int32, Data) -> Void) {
+    let p = Process()
+    let out = Pipe()
+    p.executableURL = URL(fileURLWithPath: "/bin/zsh")
+    p.arguments = ["-lc", "export PATH=$HOME/.local/bin:/opt/homebrew/bin:$PATH; " + cmd]
+    p.standardOutput = out
+    p.standardError = FileHandle.nullDevice
+    final class Buf: @unchecked Sendable {
+      var d = Data(); let l = NSLock()
+      func add(_ x: Data) { l.lock(); d.append(x); l.unlock() }
+      func get() -> Data { l.lock(); defer { l.unlock() }; return d }
+    }
+    let buf = Buf()
+    out.fileHandleForReading.readabilityHandler = { h in
+      let d = h.availableData
+      if d.isEmpty { h.readabilityHandler = nil; return }
+      buf.add(d)
+    }
+    p.terminationHandler = { pr in
+      out.fileHandleForReading.readabilityHandler = nil
+      if let rest = try? out.fileHandleForReading.readToEnd(), !rest.isEmpty { buf.add(rest) }
+      let d = buf.get()
+      DispatchQueue.main.async { done(pr.terminationStatus, d) }
+    }
+    do { try p.run() } catch {
+      out.fileHandleForReading.readabilityHandler = nil
+      done(-1, Data())
     }
   }
 
@@ -531,14 +596,28 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
   // Représentation compacte d'un message extrait ligne par ligne (aucun NSDictionary JSON conservé en RAM !).
   private enum CompactMsg {
     case user(String, [NSImage], Date)
-    case assistant(thoughts: [String], texts: [String], calls: [Step], ts: Date)
+    case assistant(thoughts: [String], texts: [String], calls: [Step], ts: Date, ctx: Int)
     case toolResult(id: String, detail: String, isError: Bool)
+    case thinkingLevel(String)
+  }
+
+  // Un fil lu sur le disque : ses éléments, le contexte utilisé au dernier appel et son niveau de réflexion.
+  struct LoadedSession {
+    var items: [Item]
+    var context: Int
+    var thinking: String?
   }
 
   // Lecture mappée + streaming ligne par ligne : zéro pic Malloc Large, autoreleasepool sur chaque ligne.
-  nonisolated static func loadLocalSession(at path: String) -> [Item]? {
-    defer { malloc_zone_pressure_relief(nil, 0) }
+  nonisolated static func loadLocalSession(at path: String) -> LoadedSession? {
     guard let data = try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe) else { return nil }
+    return parseSession(data)
+  }
+
+  // Lecture seule du fichier JSONL d'une session Pi (Pi peut être en train d'y ajouter des lignes :
+  // une dernière ligne incomplète est simplement ignorée).
+  nonisolated static func parseSession(_ data: Data) -> LoadedSession? {
+    defer { malloc_zone_pressure_relief(nil, 0) }
     var byId: [String: (parentId: String?, msg: CompactMsg?)] = [:]
     var lastId: String? = nil
     var sequential: [CompactMsg] = []
@@ -581,10 +660,14 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
                     default: break
                     }
                   }
-                  compact = .assistant(thoughts: thoughts, texts: texts, calls: calls, ts: ts)
+                  let u = m["usage"] as? [String: Any]
+                  let ctx = (u?["input"] as? Int ?? 0) + (u?["cacheRead"] as? Int ?? 0)
+                  compact = .assistant(thoughts: thoughts, texts: texts, calls: calls, ts: ts, ctx: ctx)
                 } else if role == "toolResult", let cid = m["toolCallId"] as? String {
                   compact = .toolResult(id: cid, detail: cap(text(of: m), limit: 24_000), isError: m["isError"] as? Bool ?? false)
                 }
+              } else if j["type"] as? String == "thinking_level_change", let l = j["thinkingLevel"] as? String {
+                compact = .thinkingLevel(l)
               }
               if let id {
                 byId[id] = (parent, compact)
@@ -619,13 +702,18 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
     guard !active.isEmpty else { return nil }
     var items: [Item] = []
     var turn: Turn?
+    var context = 0
+    var thinking: String? = nil
     func flush() { if var t = turn { t.working = false; items.append(.turn(t)); turn = nil } }
     for m in active {
       switch m {
+      case .thinkingLevel(let l):
+        thinking = l
       case .user(let txt, let imgs, let ts):
         flush()
         items.append(.user(UUID(), txt, imgs, ts))
-      case .assistant(let thoughts, let texts, let calls, let ts):
+      case .assistant(let thoughts, let texts, let calls, let ts, let ctx):
+        if ctx > 0 { context = ctx }
         if turn == nil { turn = Turn(start: ts) }
         for th in thoughts {
           turn!.steps.append(Step(id: UUID().uuidString, kind: "thought", title: "Thought", detail: th, time: ts))
@@ -644,12 +732,12 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
       }
     }
     flush()
-    return items
+    return LoadedSession(items: items, context: context, thinking: thinking)
   }
 
-  private func cacheItems(_ built: [Item], for path: String, date: Date) {
+  private func cacheSession(_ built: LoadedSession, for path: String, date: Date) {
     // Ne garde pas en cache les très gros fils (> 60 messages) : leur lecture disque mappée ne prend que ~3 ms.
-    guard built.count <= 60 else {
+    guard built.items.count <= 60 else {
       itemsCache.removeValue(forKey: path)
       cacheOrder.removeAll { $0 == path }
       return
@@ -672,22 +760,25 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
     DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.2, execute: w)
   }
 
-  func startPi(cwd: String, then: (() -> Void)? = nil) {
-    self.cwd = cwd
+  // (Re)lance l'unique Pi dans un dossier. Ne change pas le fil affiché.
+  // readThinking : reprendre le niveau de réflexion par défaut de Pi (seulement au lancement de l'appli).
+  func startPi(cwd: String, readThinking: Bool = false) {
+    piCwd = cwd
+    piSession = nil
+    piFresh = true
     piError = nil
     pi.start(cwd: cwd, command: isAbli ? vmPi : "exec pi --mode rpc")
-    refreshState()
-    then?()
+    refreshState(readThinking: readThinking)
   }
 
-  func refreshState() {
+  func refreshState(readThinking: Bool = false) {
     pi.send(["type": "get_state"]) { [weak self] r in
       guard let self, let d = r["data"] as? [String: Any] else { return }
       if let m = d["model"] as? [String: Any] {
         self.modelName = (m["name"] as? String) ?? (m["id"] as? String) ?? "Qwen4"
         if let cw = m["contextWindow"] as? Int { self.contextMax = cw }
       }
-      if let t = d["thinkingLevel"] as? String { self.thinking = t }
+      if readThinking, let t = d["thinkingLevel"] as? String { self.thinking = t }
     }
     pi.send(["type": "get_available_thinking_levels"]) { [weak self] r in
       if let d = r["data"] as? [String: Any], let l = d["levels"] as? [String], !l.isEmpty { self?.levels = l }
@@ -711,115 +802,165 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
 
   func setThinking(_ l: String) {
     thinking = l
-    pi.send(["type": "set_thinking_level", "level": l])
+    // Appliqué à Pi au prochain envoi (preparePi). Pendant un run, tout de suite seulement si l'on regarde
+    // le fil en cours (sinon on changerait en douce la réflexion du travail en cours).
+    if working && liveShown {
+      liveThinking = l
+      pi.send(["type": "set_thinking_level", "level": l])
+    }
   }
 
   func newThread(cwd newCwd: String? = nil) {
-    current = nil
-    loadingThread = false
-    items = []
-    contextUsed = 0
-    if let c = newCwd, c != cwd, !isAbli { startPi(cwd: c) }
-    else { pi.send(["type": "new_session"]) }
+    showDraft(cwd: newCwd ?? cwd)
   }
 
+  // Ouvrir un fil = LECTURE SEULE de son fichier de session. Ne touche jamais à Pi.
   func open(_ t: ThreadInfo) {
+    // Retour au fil où Qwen travaille : on reprend l'affichage en direct.
+    if working, let lp = livePath, t.path == lp {
+      if liveShown { if current?.path != t.path { current = t }; return }
+      unparkLive(t)
+      return
+    }
     guard current?.path != t.path || (items.isEmpty && !loadingThread) else { return }
+    parkLiveIfShown()
     flushStreamDeltas()
     MDCache.shared.purge()
     current = t
-    let targetPath = t.path
+    if !isAbli && !t.cwd.isEmpty { cwd = t.cwd }
+    viewID &+= 1
+    loadReadOnly(t)
+  }
 
-    // 1. Cache mémoire borné (0 ms, zéro flash !)
+  private func loadReadOnly(_ t: ThreadInfo) {
+    let targetPath = t.path
+    // Cache mémoire borné (0 ms)
     if let cached = itemsCache[targetPath], cached.date == t.date {
-      items = cached.items
+      items = cached.session.items
+      contextUsed = cached.session.context
+      if let l = cached.session.thinking { thinking = l }
       loadingThread = false
       scheduleMemoryTrim()
-    } else if !isAbli {
-      // 2. Lecture locale mappée directe sur disque (~2 ms) sans jamais afficher l'écran d'accueil
-      loadingThread = true
-      ioQueue.async { [weak self] in
-        let built = Store.loadLocalSession(at: targetPath)
-        DispatchQueue.main.async {
-          guard let self, self.current?.path == targetPath else { return }
-          if let built {
-            self.cacheItems(built, for: targetPath, date: t.date)
-            self.items = built
-            self.loadingThread = false
-          }
-          self.scheduleMemoryTrim()
+      return
+    }
+    items = []
+    contextUsed = 0
+    loadingThread = true
+    let finish: (LoadedSession?) -> Void = { [weak self] built in
+      guard let self, self.current?.path == targetPath else { return }
+      self.loadingThread = false
+      if let built {
+        self.cacheSession(built, for: targetPath, date: t.date)
+        self.items = built.items
+        self.contextUsed = built.context
+        if let l = built.thinking { self.thinking = l }
+      }
+      self.scheduleMemoryTrim()
+    }
+    if isAbli {
+      // Le fichier est dans la VM : simple lecture (cat), le chemin passe en base64 pour éviter tout souci de guillemets.
+      let b64 = Data(targetPath.utf8).base64EncodedString()
+      Store.shellData("limactl shell qwen-sandbox -- sudo -u agent -H bash -c 'cat \"$(echo \(b64) | base64 -d)\"'") { [weak self] code, data in
+        guard let self else { return }
+        self.ioQueue.async {
+          let built = code == 0 ? Store.parseSession(data) : nil
+          DispatchQueue.main.async { finish(built) }
         }
       }
     } else {
-      loadingThread = true
-    }
-
-    // 3. Synchronise Pi en arrière-plan (ne bloque jamais l'UI)
-    let needRpcMessages = isAbli
-    let syncPi: () -> Void = { [weak self] in
-      guard let self else { return }
-      self.pi.send(["type": "switch_session", "sessionPath": targetPath]) { [weak self] _ in
-        guard let self, self.current?.path == targetPath else { return }
-        if needRpcMessages || self.loadingThread {
-          self.pi.send(["type": "get_messages"]) { [weak self] r in
-            guard let self, self.current?.path == targetPath else { return }
-            let msgs = ((r["data"] as? [String: Any])?["messages"] as? [[String: Any]]) ?? (r["data"] as? [[String: Any]]) ?? []
-            self.ioQueue.async {
-              let built = Store.rebuild(msgs)
-              malloc_zone_pressure_relief(nil, 0)
-              DispatchQueue.main.async {
-                guard self.current?.path == targetPath else { return }
-                self.cacheItems(built, for: targetPath, date: t.date)
-                self.items = built
-                self.loadingThread = false
-                self.refreshState()
-              }
-            }
-          }
-        } else {
-          self.refreshState()
-        }
+      ioQueue.async {
+        let built = Store.loadLocalSession(at: targetPath)
+        DispatchQueue.main.async { finish(built) }
       }
     }
-    if !isAbli && !t.cwd.isEmpty && t.cwd != cwd { startPi(cwd: t.cwd, then: syncPi) }
-    else { syncPi() }
   }
 
-  nonisolated static func rebuild(_ msgs: [[String: Any]]) -> [Item] {
-    var items: [Item] = []; var turn: Turn?
-    func flush() { if var t = turn { t.working = false; items.append(.turn(t)); turn = nil } }
-    for m in msgs {
-      let role = m["role"] as? String ?? ""
-      let ts = Date(timeIntervalSince1970: ((m["timestamp"] as? Double) ?? 0) / 1000)
-      if role == "user" { flush(); items.append(.user(UUID(), text(of: m), images(of: m), ts)); continue }
-      if role == "system" { continue }
-      if turn == nil { turn = Turn(start: ts) }
-      if role == "assistant" {
-        for b in (m["content"] as? [[String: Any]]) ?? [] {
-          switch b["type"] as? String {
-          case "thinking":
-            if let s = b["thinking"] as? String, !s.isEmpty {
-              turn!.steps.append(Step(id: UUID().uuidString, kind: "thought", title: "Thought", detail: cap(s, limit: 32_000), time: ts))
-            }
-          case "text":
-            if let s = b["text"] as? String, !s.isEmpty {
-              if !turn!.answer.isEmpty { turn!.steps.append(Step(id: UUID().uuidString, kind: "note", title: turn!.answer, time: ts)) }
-              turn!.answer = s
-            }
-          case "toolCall":
-            let id = b["id"] as? String ?? UUID().uuidString
-            turn!.steps.append(Store.toolStep(id: id, name: b["name"] as? String ?? "tool", args: b["arguments"] as? [String: Any] ?? [:], time: ts))
-          default: break
-          }
-        }
-        turn!.end = ts
-      } else if role == "toolResult", let id = m["toolCallId"] as? String, let i = turn!.steps.firstIndex(where: { $0.id == id }) {
-        turn!.steps[i].detail = cap(text(of: m), limit: 24_000)
-        turn!.steps[i].isError = m["isError"] as? Bool ?? false
+  // Avant d'afficher un autre fil : si Pi travaille, on met de côté le fil en cours (Pi continue d'y écrire).
+  // Dans tous les cas, le fil affiché ne reçoit plus les événements de Pi jusqu'au prochain envoi.
+  private func parkLiveIfShown() {
+    guard liveShown else { return }
+    if working {
+      flushStreamDeltas()
+      parked = Parked(items: items, context: contextUsed, thinking: thinking, cwd: cwd)
+    }
+    liveShown = false
+  }
+
+  private func unparkLive(_ t: ThreadInfo?) {
+    current = t
+    items = parked.items
+    contextUsed = parked.context
+    thinking = parked.thinking
+    if !isAbli { cwd = parked.cwd }
+    parked = Parked()
+    liveShown = true
+    loadingThread = false
+    viewID &+= 1
+    streamTick &+= 1
+  }
+
+  // Bouton « Voir » du bandeau : revenir au fil où Qwen travaille.
+  func showLiveThread() {
+    guard working, !liveShown else { return }
+    unparkLive(livePath.flatMap { p in threads.first { $0.path == p } })
+  }
+
+  // Fin du run (normal, échec ou Pi arrêté). Le fil mis de côté est abandonné : le fichier de session fait foi.
+  private func endRun() {
+    working = false
+    parked = Parked()
+  }
+
+  // Prépare l'unique Pi pour envoyer dans `target` (nil = nouveau fil dans `targetCwd`).
+  // À n'appeler que quand Pi est libre : switch_session / new_session coupent un travail en cours.
+  private func preparePi(for target: ThreadInfo?, cwd targetCwd: String, thinking level: String?, _ done: @escaping (Bool, String) -> Void) {
+    let finish: (Bool, String) -> Void = { [weak self] ok, err in
+      if ok, let level, let self { self.pi.send(["type": "set_thinking_level", "level": level]) }
+      done(ok, err)
+    }
+    let replyOK: ([String: Any]) -> (Bool, String) = { r in
+      if r["success"] as? Bool == false { return (false, r["error"] as? String ?? "Pi a refusé la commande") }
+      if (r["data"] as? [String: Any])?["cancelled"] as? Bool == true { return (false, "Changement de fil annulé par une extension de Pi") }
+      return (true, "")
+    }
+    if let t = target {
+      if piSession == t.path { finish(true, ""); return }
+      if !isAbli && !t.cwd.isEmpty && t.cwd != piCwd { startPi(cwd: t.cwd) }
+      pi.send(["type": "switch_session", "sessionPath": t.path]) { [weak self] r in
+        let (ok, err) = replyOK(r)
+        if ok, let self { self.piSession = t.path; self.piFresh = false }
+        finish(ok, err)
+      }
+    } else {
+      if !isAbli && targetCwd != piCwd { startPi(cwd: targetCwd); finish(true, ""); return }
+      if piFresh { finish(true, ""); return }
+      pi.send(["type": "new_session"]) { [weak self] r in
+        let (ok, err) = replyOK(r)
+        if ok, let self { self.piSession = nil; self.piFresh = true }
+        finish(ok, err)
       }
     }
-    flush()
-    return items
+  }
+
+  // Après le départ d'un run : apprend le fichier de session (indispensable pour un fil neuf) et l'affiche dans la liste.
+  private func learnLiveSession(attempt: Int = 0) {
+    pi.send(["type": "get_state"]) { [weak self] r in
+      guard let self, self.working, let d = r["data"] as? [String: Any], let f = d["sessionFile"] as? String else { return }
+      self.piSession = f
+      if self.livePath == nil { self.livePath = f }
+      self.loadThreads { [weak self] in
+        guard let self else { return }
+        if let found = self.threads.first(where: { $0.path == f }) {
+          if self.working && self.liveShown && self.current == nil { self.current = found }
+          if self.liveTitle.isEmpty || self.current?.path == f { self.liveTitle = found.title }
+        } else if attempt < 3 && self.working {
+          // Pi n'a peut-être pas encore écrit le fichier : on réessaie un peu plus tard.
+          DispatchQueue.main.asyncAfter(deadline: .now() + 1.0 + Double(attempt)) { [weak self] in
+            self?.learnLiveSession(attempt: attempt + 1)
+          }
+        }
+      }
+    }
   }
 
   nonisolated static func toolStep(id: String, name: String, args: [String: Any], time: Date = Date()) -> Step {
@@ -844,24 +985,33 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
   }
 
   // ---------- envoi + événements (avec coalescing 50fps en streaming) ----------
-  func send(_ text: String, attachments: [Attachment] = []) {
+  // Renvoie false si le message n'est pas parti (la zone de saisie garde alors le texte).
+  @discardableResult
+  func send(_ text: String, attachments: [Attachment] = []) -> Bool {
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty || !attachments.isEmpty else { return }
+    guard !trimmed.isEmpty || !attachments.isEmpty else { return false }
 
     if attachments.isEmpty {
-      if trimmed == "/new" { openNewThreadModal(); return }
-      if trimmed == "/stop" { stopServer(); return }
-      if trimmed == "/vision" { setVision(!vision); showToast(vision ? "Vision activée" : "Vision désactivée"); return }
-      if trimmed == "/compact" {
-        pi.send(["type": "compact"]) { [weak self] _ in self?.showToast("Contexte compacté") }
-        return
-      }
+      if trimmed == "/new" { openNewThreadModal(); return true }
+      if trimmed == "/stop" { stopServer(); return true }
+      if trimmed == "/vision" { setVision(!vision); showToast(vision ? "Vision activée" : "Vision désactivée"); return true }
+      if trimmed == "/compact" { compactCurrent(); return true }
       if trimmed.hasPrefix("/rename ") {
         let newTitle = String(trimmed.dropFirst(8)).trimmingCharacters(in: .whitespacesAndNewlines)
         if let cur = current, !newTitle.isEmpty { rename(cur, to: newTitle) }
         else { showToast("Ouvre un fil avant de le renommer") }
-        return
+        return true
       }
+    }
+
+    // Un seul Pi : tant qu'il travaille sur un autre fil, rien ne part d'ici (il faudrait l'arrêter).
+    if working && !liveShown {
+      showToast("Qwen travaille sur un autre fil — attends ou arrête-le")
+      return false
+    }
+    if loadingThread {
+      showToast("Le fil est encore en cours de chargement")
+      return false
     }
 
     let imgAttachments = attachments.filter { $0.isImage && $0.data != nil }
@@ -888,28 +1038,51 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
     var cmd: [String: Any] = ["type": "prompt", "message": fullMessage]
     if !imgsPayload.isEmpty { cmd["images"] = imgsPayload }
     if working {
+      // Fil en cours affiché : le message est glissé à Qwen (steer), comme avant.
       cmd["streamingBehavior"] = "steer"
       pi.send(cmd)
-      return
+      return true
     }
 
+    // Le fil visé est figé maintenant : même si l'on change de fil pendant le démarrage de Qwen,
+    // c'est bien dans CE fil que Pi enverra le message.
+    let target = current
+    let targetCwd = cwd
+    livePath = target?.path
+    liveTitle = target?.title ?? String(fullMessage.prefix(80)).replacingOccurrences(of: "\n", with: " ")
+    liveThinking = thinking
+    liveShown = true
+    parked = Parked()
     items.append(.turn(Turn()))
     working = true
     turnStart = Date()
 
     let go = { [weak self] in
-      self?.pi.send(cmd) { [weak self] r in
-        if r["success"] as? Bool == false {
-          self?.working = false
-          self?.mutateTurn { $0.working = false; $0.answer = "⚠️ " + (r["error"] as? String ?? "erreur") }
-        } else if let d = r["data"] as? [String: Any], d["disposition"] as? String == "handled" {
-          self?.working = false
-          self?.mutateTurn { $0.working = false; $0.end = Date() }
+      guard let self else { return }
+      self.preparePi(for: target, cwd: targetCwd, thinking: self.liveThinking) { [weak self] ok, err in
+        guard let self else { return }
+        guard ok else {
+          self.mutateTurn { $0.working = false; $0.end = Date(); $0.answer = "⚠️ " + err }
+          self.endRun()
+          return
+        }
+        self.piFresh = false
+        self.pi.send(cmd) { [weak self] r in
+          guard let self else { return }
+          if r["success"] as? Bool == false {
+            self.mutateTurn { $0.working = false; $0.answer = "⚠️ " + (r["error"] as? String ?? "erreur") }
+            self.endRun()
+          } else if let d = r["data"] as? [String: Any], d["disposition"] as? String == "handled" {
+            self.mutateTurn { $0.working = false; $0.end = Date() }
+            self.endRun()
+          } else {
+            self.learnLiveSession()
+          }
         }
       }
     }
 
-    if serverMatches { go(); return }
+    if serverMatches { go(); return true }
     let label = (isAbli ? "Qwen4 abliterated" : "Qwen4") + " · " + configLabel
     mutateTurn { $0.steps.append(Step(id: "server", kind: "server", verb: "Starting", title: "\(label)…", running: true)) }
     let t0 = Date()
@@ -925,22 +1098,56 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
         }
       }
       if ok { go() }
-      else { self.working = false; self.mutateTurn { $0.working = false; $0.end = Date() } }
+      else { self.mutateTurn { $0.working = false; $0.end = Date() }; self.endRun() }
+    }
+    return true
+  }
+
+  private func compactCurrent() {
+    if working { showToast("Qwen travaille — compacte quand il aura fini"); return }
+    guard let t = current else { showToast("Ouvre un fil avant de le compacter"); return }
+    preparePi(for: t, cwd: t.cwd, thinking: nil) { [weak self] ok, err in
+      guard let self else { return }
+      guard ok else { self.showToast(err); return }
+      self.showToast("Compactage en cours…")
+      self.pi.send(["type": "compact"]) { [weak self] r in
+        guard let self else { return }
+        if r["success"] as? Bool == false {
+          self.showToast("Échec du compactage : " + (r["error"] as? String ?? "erreur"))
+          return
+        }
+        self.showToast("Contexte compacté")
+        // Relit le fil depuis le disque s'il est toujours affiché
+        if self.current?.path == t.path && !self.working {
+          self.itemsCache.removeValue(forKey: t.path)
+          self.loadReadOnly(t)
+        }
+      }
     }
   }
 
+  // Arrête le travail en cours, quel que soit le fil affiché.
   func stop() {
     pi.send(["type": "clear_queue"]) { [weak self] _ in
       self?.pi.send(["type": "abort"])
     }
   }
 
+  // Modifie le dernier tour du fil en cours : celui affiché, ou celui mis de côté si l'on regarde un autre fil.
   func mutateTurn(_ f: (inout Turn) -> Void) {
-    guard let i = items.lastIndex(where: { if case .turn = $0 { return true } else { return false } }),
-          case .turn(var t) = items[i] else { return }
+    if liveShown {
+      if Store.mutateLastTurn(&items, f) { streamTick &+= 1 }
+    } else {
+      _ = Store.mutateLastTurn(&parked.items, f)
+    }
+  }
+
+  private static func mutateLastTurn(_ arr: inout [Item], _ f: (inout Turn) -> Void) -> Bool {
+    guard let i = arr.lastIndex(where: { if case .turn = $0 { return true } else { return false } }),
+          case .turn(var t) = arr[i] else { return false }
     f(&t)
-    items[i] = .turn(t)
-    streamTick &+= 1
+    arr[i] = .turn(t)
+    return true
   }
 
   private func scheduleFlush() {
@@ -973,7 +1180,10 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
     case "message_update":
       if let u = e["usage"] as? [String: Any], let inp = u["input"] as? Int {
         let cr = u["cacheRead"] as? Int ?? 0
-        if inp + cr > 0 && contextUsed != inp + cr { contextUsed = inp + cr }
+        if inp + cr > 0 {
+          if liveShown { if contextUsed != inp + cr { contextUsed = inp + cr } }
+          else { parked.context = inp + cr }
+        }
       }
       guard let a = e["assistantMessageEvent"] as? [String: Any] else { return }
       let d = a["delta"] as? String ?? ""
@@ -1018,23 +1228,27 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
       }
     case "agent_settled":
       flushStreamDeltas()
-      working = false
-      mutateTurn { $0.working = false; $0.end = Date() }
-      if let cur = current {
-        cacheItems(items, for: cur.path, date: Date())
-      }
-      loadThreads()
+      if working { mutateTurn { $0.working = false; $0.end = Date() } }
+      let shownAtEnd = working && liveShown
+      let vid = viewID
+      endRun()
+      // Pi reste sur ce fil : on note son fichier, et si on le regarde encore (fil neuf), on lui donne son titre.
       pi.send(["type": "get_state"]) { [weak self] r in
-        if let d = r["data"] as? [String: Any], let f = d["sessionFile"] as? String, let self {
-          if let found = self.threads.first(where: { $0.path == f }) {
-            self.current = found
-            self.cacheItems(self.items, for: found.path, date: found.date)
-          }
+        guard let self, let d = r["data"] as? [String: Any], let f = d["sessionFile"] as? String else { self?.loadThreads(); return }
+        self.piSession = f
+        if self.livePath == nil { self.livePath = f }
+        self.loadThreads { [weak self] in
+          guard let self, shownAtEnd, self.viewID == vid, self.current == nil,
+                let found = self.threads.first(where: { $0.path == f }) else { return }
+          self.current = found
         }
       }
       scheduleMemoryTrim()
     case "session_info_changed": loadThreads()
-    case "thinking_level_changed": if let l = e["level"] as? String { thinking = l }
+    case "thinking_level_changed":
+      if let l = e["level"] as? String {
+        if !working || liveShown { thinking = l } else { parked.thinking = l }
+      }
     default: break
     }
   }

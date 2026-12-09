@@ -756,9 +756,9 @@ struct Sidebar: View {
   var body: some View {
     @Bindable var store = s
     let vis = visible
-    let currentPath = s.current?.path
+    let livePath = s.livePath
     let isWorkingNow = s.working
-    let working = vis.filter { isWorkingNow && currentPath == $0.path }
+    let working = vis.filter { isWorkingNow && livePath == $0.path }
     let workingPaths = Set(working.map(\.path))
     let active = vis.filter { !s.isSettled($0) && !workingPaths.contains($0.path) }
     let settled = vis.filter { s.isSettled($0) && !workingPaths.contains($0.path) }
@@ -1701,6 +1701,33 @@ struct Composer: View {
   var body: some View {
     let slashList = matchingSlash
     VStack(alignment: .leading, spacing: 6) {
+      // On lit un autre fil pendant que Qwen travaille : on le dit, avec de quoi y revenir ou l'arrêter.
+      if s.working && !s.liveShown {
+        HStack(spacing: 8) {
+          ProgressView().controlSize(.mini).scaleEffect(0.75)
+          Text("Qwen travaille sur « \(s.liveTitle.isEmpty ? "un nouveau fil" : s.liveTitle) »")
+            .font(.system(size: 13.5))
+            .foregroundColor(T.textSecondary)
+            .lineLimit(1)
+            .truncationMode(.middle)
+          Spacer(minLength: 8)
+          Text("Voir")
+            .font(.system(size: 13, weight: .medium)).foregroundColor(T.link)
+            .padding(.horizontal, 8).padding(.vertical, 3)
+            .clickable(6)
+            .onTapGesture { s.showLiveThread() }
+          Text("Arrêter")
+            .font(.system(size: 13, weight: .medium)).foregroundColor(T.error)
+            .padding(.horizontal, 8).padding(.vertical, 3)
+            .clickable(6)
+            .onTapGesture { s.stop() }
+        }
+        .padding(.leading, 12).padding(.trailing, 6).padding(.vertical, 5)
+        .background(RoundedRectangle(cornerRadius: 12).fill(T.surface))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(T.border, lineWidth: 1))
+        .transition(.opacity)
+      }
+
       if !slashList.isEmpty {
         Panel {
           ScrollView {
@@ -1843,17 +1870,19 @@ struct Composer: View {
             withAnimation(.easeOut(duration: 0.14)) { s.showPicker.toggle() }
           }
 
-          Button(action: { s.working ? s.stop() : submit() }) {
-            Image(systemName: s.working ? "stop.fill" : "arrow.up")
-              .font(.system(size: s.working ? 12 : 14, weight: .bold))
-              .foregroundColor(s.working ? .white : (canSend ? Color.black : T.muted))
+          // Bouton Arrêter seulement sur le fil où Qwen travaille ; ailleurs le bandeau au-dessus s'en charge.
+          let showStop = s.working && s.liveShown
+          Button(action: { showStop ? s.stop() : submit() }) {
+            Image(systemName: showStop ? "stop.fill" : "arrow.up")
+              .font(.system(size: showStop ? 12 : 14, weight: .bold))
+              .foregroundColor(showStop ? .white : (canSend ? Color.black : T.muted))
               .frame(width: 33, height: 33)
-              .background(Circle().fill(s.working ? T.error : (canSend ? T.text : T.input)))
+              .background(Circle().fill(showStop ? T.error : (canSend ? T.text : T.input)))
           }
           .buttonStyle(.plain)
-          .disabled(!s.working && !canSend)
-          .pointerStyle(s.working || canSend ? .link : nil)
-          .help(s.working ? "Arrêter" : "Envoyer (Entrée)")
+          .disabled(!showStop && !canSend)
+          .pointerStyle(showStop || canSend ? .link : nil)
+          .help(showStop ? "Arrêter" : "Envoyer (Entrée)")
         }
         .padding(.horizontal, 12).padding(.bottom, 10).padding(.top, 4)
       }
@@ -1891,12 +1920,11 @@ struct Composer: View {
 
   func submit() {
     guard canSend else { return }
-    let t = text
-    let atts = attachments
+    // Si le message ne part pas (Qwen occupé sur un autre fil…), on garde le texte.
+    guard s.send(text, attachments: attachments) else { return }
     text = ""
     editorHeight = 36
     attachments = []
-    s.send(t, attachments: atts)
   }
 
   func pickFiles() {
