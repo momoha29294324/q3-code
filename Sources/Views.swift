@@ -18,36 +18,93 @@ func projectName(_ cwd: String) -> String {
 
 // Un texte très long dans UN seul Text devient un calque d'écran géant : au-delà de ~8 000 pt de haut
 // (16 384 px en Retina) il ne se dessine plus et la zone reste noire/vide. On le découpe donc en morceaux
-// d'au plus `maxLines` lignes / `maxChars` caractères, coupés à un retour à la ligne quand c'est possible.
-func textChunks(_ s: String, maxChars: Int = 1_500, maxLines: Int = 40) -> [String] {
-  if s.utf8.count <= maxChars {
+// d'au plus `maxLines` lignes / `maxChars` octets UTF-8, coupés à un retour à la ligne.
+// Une ligne plus longue qu'un morceau est coupée de préférence juste après une espace.
+// Un seul passage sur les octets (O(n)), jamais au milieu d'un caractère UTF-8.
+func textChunks(_ input: String, maxChars: Int = 1_500, maxLines: Int = 40) -> [String] {
+  if input.utf8.count <= maxChars {
     var nl = 0
-    for b in s.utf8 where b == 0x0A { nl += 1 }
-    if nl < maxLines { return [s] }
+    for b in input.utf8 where b == 0x0A { nl += 1 }
+    if nl < maxLines { return [input] }
   }
-  var out: [String] = []
-  var cur: [Substring] = []
-  var curChars = 0
-  func emit() {
-    if !cur.isEmpty { out.append(cur.joined(separator: "\n")) }
-    cur.removeAll(keepingCapacity: true)
-    curChars = 0
-  }
-  for line in s.split(separator: "\n", omittingEmptySubsequences: false) {
-    var rest = line
-    // Ligne sans retour à la ligne plus longue qu'un morceau (code minifié…) : coupée net.
-    while rest.count > maxChars {
-      emit()
-      let cut = rest.index(rest.startIndex, offsetBy: maxChars)
-      out.append(String(rest[..<cut]))
-      rest = rest[cut...]
+  var s = input
+  s.makeContiguousUTF8()   // texte venu de JSONSerialization = NSString : on le passe en UTF-8 contigu une fois
+  let result: [String]? = s.utf8.withContiguousStorageIfAvailable { buf -> [String] in
+    let total = buf.count
+    var out: [String] = []
+    func emit(_ a: Int, _ b: Int) {
+      out.append(String(decoding: UnsafeBufferPointer(rebasing: buf[a..<b]), as: UTF8.self))
     }
-    if !cur.isEmpty && (curChars + rest.count > maxChars || cur.count >= maxLines) { emit() }
-    cur.append(rest)
-    curChars += rest.count + 1
+    var hasChunk = false
+    var cStart = 0
+    var cEnd = 0
+    var cLines = 0
+    func flush() {
+      if hasChunk { emit(cStart, cEnd) }
+      hasChunk = false
+      cLines = 0
+    }
+    var ls = 0
+    while true {
+      var le = ls
+      while le < total && buf[le] != 0x0A { le += 1 }
+      var a = ls
+      // Ligne plus longue qu'un morceau (réflexion sans retour à la ligne, code minifié…)
+      if le - a > maxChars {
+        flush()
+        while le - a > maxChars {
+          var cut = a + maxChars
+          let floor = max(a + 1, cut - 200)
+          var k = cut
+          while k > floor && buf[k - 1] != 0x20 { k -= 1 }
+          if k > floor { cut = k }
+          while cut > a + 1 && (buf[cut] & 0xC0) == 0x80 { cut -= 1 }
+          emit(a, cut)
+          a = cut
+        }
+      }
+      if hasChunk && (le - cStart > maxChars || cLines >= maxLines) { flush() }
+      if !hasChunk { cStart = a; hasChunk = true }
+      cEnd = le
+      cLines += 1
+      if le >= total { break }
+      ls = le + 1
+    }
+    flush()
+    return out
   }
-  emit()
-  return out.isEmpty ? [""] : out
+  return result ?? [input]
+}
+
+// Découpe faite une seule fois par version du texte (le rendu SwiftUI rappelle body souvent).
+// Cache borné en octets : pendant l'écriture, chaque version du texte est une nouvelle entrée.
+@MainActor final class TextChunkCache {
+  static let shared = TextChunkCache()
+  private struct Key: Hashable {
+    let text: String
+    let maxChars: Int
+    let maxLines: Int
+  }
+  private var map: [Key: [String]] = [:]
+  private var order: [Key] = []
+  private var bytes = 0
+
+  func chunks(_ s: String, maxChars: Int = 1_500, maxLines: Int = 40) -> [String] {
+    // Texte court : rien à mettre en cache.
+    if s.utf8.count <= maxChars { return textChunks(s, maxChars: maxChars, maxLines: maxLines) }
+    let k = Key(text: s, maxChars: maxChars, maxLines: maxLines)
+    if let hit = map[k] { return hit }
+    let r = textChunks(s, maxChars: maxChars, maxLines: maxLines)
+    map[k] = r
+    order.append(k)
+    bytes += s.utf8.count
+    while bytes > 3_000_000, order.count > 1 {
+      let old = order.removeFirst()
+      bytes -= old.text.utf8.count
+      map.removeValue(forKey: old)
+    }
+    return r
+  }
 }
 
 // Texte brut long, affiché en morceaux empilés (même rendu qu'un seul Text, sans limite de hauteur).
@@ -59,7 +116,7 @@ struct LongText: View {
   var design: Font.Design = .default
 
   var body: some View {
-    let parts = textChunks(text)
+    let parts = TextChunkCache.shared.chunks(text)
     if parts.count == 1 {
       piece(parts[0])
     } else {
