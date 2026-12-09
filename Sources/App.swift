@@ -6,6 +6,7 @@ extension Notification.Name {
   static let toggleSidebar = Notification.Name("q3code.toggleSidebar")
   static let toggleInfo = Notification.Name("q3code.toggleInfo")
   static let toggleBrowser = Notification.Name("q3code.toggleBrowser")
+  static let browserFocusTarget = Notification.Name("q3code.browserFocusTarget")
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {

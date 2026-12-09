@@ -2,18 +2,53 @@ import SwiftUI
 import AppKit
 import Observation
 
+struct BrowserTab: Identifiable, Equatable {
+  let id: String
+  var title: String
+  var url: String
+
+  var shortLabel: String {
+    let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !t.isEmpty && t != "about:blank" { return t }
+    if let u = URL(string: url), let h = u.host, !h.isEmpty {
+      let path = u.path.isEmpty || u.path == "/" ? "" : u.path
+      return h + path
+    }
+    return url.isEmpty ? "Nouvel onglet" : url
+  }
+}
+
 // Vue en direct du Chrome distant (CDP 127.0.0.1:9333 via tunnel SSH).
+// - Adapte automatiquement la taille de Chrome au panneau (Emulation.setDeviceMetricsOverride + setScrollbarsHidden)
+// - Sélecteur d'onglets + suivi automatique de l'onglet ouvert par les outils navigateur de Pi.
 @Observable @MainActor final class RemoteBrowser {
   var frame: NSImage?
   var url = ""
   var status = "Connexion au navigateur distant…"
   var active = false
+  var tabs: [BrowserTab] = []
+  var activeTargetId: String? = nil
 
   @ObservationIgnored private var ws: URLSessionWebSocketTask?
   @ObservationIgnored private var n = 0
   @ObservationIgnored private var session: String?
-  @ObservationIgnored private var target: String?
   @ObservationIgnored private var callbacks: [Int: ([String: Any]) -> Void] = [:]
+  @ObservationIgnored private var viewportSize: CGSize = CGSize(width: 720, height: 780)
+  @ObservationIgnored private var lastAppliedViewport: CGSize = .zero
+  @ObservationIgnored private var resizeWork: DispatchWorkItem?
+  @ObservationIgnored private var piAutoSwitchUntil: Date = .distantPast
+  @ObservationIgnored private var piHintTokens: [String] = []
+  @ObservationIgnored private let decodeQueue = DispatchQueue(label: "local.q3code.cdp.decode", qos: .userInitiated)
+  @ObservationIgnored private let urlSession: URLSession = {
+    let cfg = URLSessionConfiguration.ephemeral
+    cfg.urlCache = nil
+    return URLSession(configuration: cfg)
+  }()
+
+  private static let portMap: [String: String] = [
+    "8765": "18765", "3000": "18730", "5173": "18751",
+    "8080": "18780", "8000": "18781", "4321": "18743",
+  ]
 
   func start() {
     guard !active else { return }
@@ -21,7 +56,7 @@ import Observation
     status = "Connexion au navigateur distant…"
     var req = URLRequest(url: URL(string: "http://127.0.0.1:9333/json/version")!)
     req.timeoutInterval = 2
-    URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
+    urlSession.dataTask(with: req) { [weak self] data, _, _ in
       DispatchQueue.main.async {
         guard let self else { return }
         guard let data,
@@ -32,36 +67,44 @@ import Observation
           self.active = false
           return
         }
-        self.ws = URLSession.shared.webSocketTask(with: u)
+        self.ws = self.urlSession.webSocketTask(with: u)
         self.ws?.maximumMessageSize = 32 << 20
         self.ws?.resume()
         self.receive()
         self.status = "Connecté"
         self.send("Target.setDiscoverTargets", ["discover": true])
-        self.send("Target.getTargets", [:]) { r in
-          let infos = ((r["result"] as? [String: Any])?["targetInfos"] as? [[String: Any]]) ?? []
-          if let p = infos.last(where: { $0["type"] as? String == "page" }), let id = p["targetId"] as? String {
-            self.attach(id, url: p["url"] as? String ?? "")
-          } else {
-            self.send("Target.createTarget", ["url": "about:blank"])
-          }
-        }
+        self.refreshTargets(autoPick: true)
       }
     }.resume()
   }
 
   func stop() {
+    resizeWork?.cancel()
     active = false
     ws?.cancel(with: .goingAway, reason: nil)
     ws = nil
     session = nil
-    target = nil
+    activeTargetId = nil
+    lastAppliedViewport = .zero
     callbacks.removeAll()
   }
 
   func reconnect() {
     stop()
     start()
+  }
+
+  func updateViewport(_ size: CGSize) {
+    let w = max(320, floor(size.width))
+    let h = max(240, floor(size.height))
+    guard abs(w - viewportSize.width) >= 4 || abs(h - viewportSize.height) >= 4 else { return }
+    viewportSize = CGSize(width: w, height: h)
+    resizeWork?.cancel()
+    let work = DispatchWorkItem { [weak self] in
+      self?.applyViewportToCurrentSession()
+    }
+    resizeWork = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.16, execute: work)
   }
 
   func navigate(_ s: String) {
@@ -71,17 +114,148 @@ import Observation
     if let session { send("Page.navigate", ["url": u], session: session) }
   }
 
+  func newTab() {
+    send("Target.createTarget", ["url": "about:blank"]) { [weak self] r in
+      if let id = (r["result"] as? [String: Any])?["targetId"] as? String {
+        self?.attach(id, url: "about:blank")
+      }
+    }
+  }
+
+  func closeTab(_ id: String) {
+    send("Target.closeTarget", ["targetId": id])
+  }
+
+  func selectTab(_ tab: BrowserTab) {
+    piAutoSwitchUntil = .distantPast
+    attach(tab.id, url: tab.url)
+  }
+
+  // Appelé quand un outil navigateur de Pi (browser_check / browser_eval / …) démarre dans le fil.
+  func expectPiNavigation(hint: String) {
+    piAutoSwitchUntil = Date().addingTimeInterval(20)
+    piHintTokens = Self.tokens(from: hint)
+    if active {
+      refreshTargets(autoPick: false)
+      if let match = tabs.last(where: { matchesPiHint($0.url) }) {
+        attach(match.id, url: match.url)
+      }
+    }
+  }
+
+  private static func tokens(from hint: String) -> [String] {
+    let trimmed = hint.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return [] }
+    var toks: [String] = []
+    if trimmed.lowercased().hasPrefix("http://") || trimmed.lowercased().hasPrefix("https://") {
+      if let u = URL(string: trimmed) {
+        if let host = u.host, !host.isEmpty { toks.append(host.lowercased()) }
+        if let port = u.port {
+          let p = String(port)
+          toks.append(":\(p)")
+          if let mapped = portMap[p] { toks.append(":\(mapped)") }
+        }
+        let path = u.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if !path.isEmpty { toks.append(path.lowercased()) }
+      }
+    } else {
+      let clean = trimmed.replacingOccurrences(of: "./", with: "").lowercased()
+      toks.append(":18765")
+      toks.append(":8765")
+      if !clean.isEmpty { toks.append(clean) }
+    }
+    return toks
+  }
+
+  private func matchesPiHint(_ urlStr: String) -> Bool {
+    guard !piHintTokens.isEmpty else { return false }
+    let low = urlStr.lowercased()
+    return piHintTokens.contains { low.contains($0) }
+  }
+
+  private func isLocalAgentURL(_ urlStr: String) -> Bool {
+    let low = urlStr.lowercased()
+    return low.contains("127.0.0.1:") || low.contains("localhost:")
+      || low.contains(":18765") || low.contains(":18730") || low.contains(":18751")
+  }
+
+  private func isPageTarget(_ info: [String: Any]) -> Bool {
+    guard info["type"] as? String == "page" else { return false }
+    let u = (info["url"] as? String ?? "").lowercased()
+    if u.hasPrefix("devtools://") || u.hasPrefix("chrome-extension://") { return false }
+    return true
+  }
+
+  private func refreshTargets(autoPick: Bool) {
+    send("Target.getTargets", [:]) { [weak self] r in
+      guard let self else { return }
+      let infos = ((r["result"] as? [String: Any])?["targetInfos"] as? [[String: Any]]) ?? []
+      let pages = infos.filter { self.isPageTarget($0) }.compactMap { t -> BrowserTab? in
+        guard let id = t["targetId"] as? String else { return nil }
+        return BrowserTab(id: id, title: t["title"] as? String ?? "", url: t["url"] as? String ?? "")
+      }
+      self.tabs = pages
+      if let match = pages.last(where: { self.matchesPiHint($0.url) }), Date() < self.piAutoSwitchUntil {
+        self.attach(match.id, url: match.url)
+        return
+      }
+      if autoPick || self.activeTargetId == nil || !pages.contains(where: { $0.id == self.activeTargetId }) {
+        if let local = pages.last(where: { self.isLocalAgentURL($0.url) }) {
+          self.attach(local.id, url: local.url)
+        } else if let nonBlank = pages.first(where: { !$0.url.isEmpty && $0.url != "about:blank" }) {
+          self.attach(nonBlank.id, url: nonBlank.url)
+        } else if let first = pages.first {
+          self.attach(first.id, url: first.url)
+        } else {
+          self.send("Target.createTarget", ["url": "about:blank"])
+        }
+      }
+    }
+  }
+
   private func attach(_ id: String, url: String) {
-    guard id != target else { return }
+    guard id != activeTargetId else { return }
     if let s = session { send("Page.stopScreencast", [:], session: s) }
-    target = id
+    activeTargetId = id
     self.url = url
-    send("Target.attachToTarget", ["targetId": id, "flatten": true]) { r in
-      guard let s = (r["result"] as? [String: Any])?["sessionId"] as? String else { return }
+    lastAppliedViewport = .zero
+    send("Target.attachToTarget", ["targetId": id, "flatten": true]) { [weak self] r in
+      guard let self, self.activeTargetId == id,
+            let s = (r["result"] as? [String: Any])?["sessionId"] as? String else { return }
       self.session = s
       self.send("Page.enable", [:], session: s)
-      self.send("Page.startScreencast", ["format": "jpeg", "quality": 70, "maxWidth": 1400, "maxHeight": 1000, "everyNthFrame": 1], session: s)
+      self.applyViewportToCurrentSession(forceRestart: true)
     }
+  }
+
+  private func applyViewportToCurrentSession(forceRestart: Bool = false) {
+    guard let s = session else { return }
+    let w = max(320, Int(viewportSize.width.rounded()))
+    let h = max(240, Int(viewportSize.height.rounded()))
+    let next = CGSize(width: w, height: h)
+    if !forceRestart && abs(next.width - lastAppliedViewport.width) < 4 && abs(next.height - lastAppliedViewport.height) < 4 {
+      return
+    }
+    lastAppliedViewport = next
+    let scale: Double = (w <= 960 && h <= 1100) ? 2.0 : 1.5
+    let maxW = max(320, Int(Double(w) * scale))
+    let maxH = max(240, Int(Double(h) * scale))
+
+    send("Emulation.setDeviceMetricsOverride", [
+      "width": w,
+      "height": h,
+      "deviceScaleFactor": scale,
+      "mobile": false,
+    ], session: s)
+    send("Emulation.setScrollbarsHidden", ["hidden": true], session: s)
+    send("Page.stopScreencast", [:], session: s)
+    send("Page.startScreencast", [
+      "format": "jpeg",
+      "quality": 76,
+      "maxWidth": maxW,
+      "maxHeight": maxH,
+      "everyNthFrame": 1,
+    ], session: s)
   }
 
   private func send(_ method: String, _ params: [String: Any], session: String? = nil, _ cb: (([String: Any]) -> Void)? = nil) {
@@ -117,23 +291,45 @@ import Observation
     let p = j["params"] as? [String: Any] ?? [:]
     switch j["method"] as? String {
     case "Page.screencastFrame":
-      if let b = p["data"] as? String, let d = Data(base64Encoded: b) { frame = NSImage(data: d) }
-      if let sid = p["sessionId"] as? Int, let s = session { send("Page.screencastFrameAck", ["sessionId": sid], session: s) }
+      if let sid = p["sessionId"] as? Int, let s = session {
+        send("Page.screencastFrameAck", ["sessionId": sid], session: s)
+      }
+      if let b = p["data"] as? String {
+        decodeQueue.async { [weak self] in
+          guard let d = Data(base64Encoded: b), let img = NSImage(data: d) else { return }
+          DispatchQueue.main.async { self?.frame = img }
+        }
+      }
     case "Page.frameNavigated":
-      if let f = p["frame"] as? [String: Any], f["parentId"] == nil, let u = f["url"] as? String { url = u }
+      if let f = p["frame"] as? [String: Any], f["parentId"] == nil, let u = f["url"] as? String {
+        url = u
+        if let aid = activeTargetId, let idx = tabs.firstIndex(where: { $0.id == aid }) {
+          tabs[idx].url = u
+        }
+      }
     case "Target.targetCreated", "Target.targetInfoChanged":
-      if let t = p["targetInfo"] as? [String: Any], t["type"] as? String == "page", let id = t["targetId"] as? String {
-        if j["method"] as? String == "Target.targetCreated" { attach(id, url: t["url"] as? String ?? "") }
-        else if id == target { url = t["url"] as? String ?? url }
+      guard let t = p["targetInfo"] as? [String: Any], isPageTarget(t), let id = t["targetId"] as? String else { return }
+      let tab = BrowserTab(id: id, title: t["title"] as? String ?? "", url: t["url"] as? String ?? "")
+      if let idx = tabs.firstIndex(where: { $0.id == id }) {
+        tabs[idx] = tab
+      } else {
+        tabs.append(tab)
+      }
+      let isCreated = (j["method"] as? String == "Target.targetCreated")
+      let piWatching = Date() < piAutoSwitchUntil
+      if id == activeTargetId {
+        url = tab.url
+      } else if activeTargetId == nil {
+        attach(id, url: tab.url)
+      } else if piWatching && (isCreated || matchesPiHint(tab.url) || isLocalAgentURL(tab.url)) {
+        attach(id, url: tab.url)
       }
     case "Target.targetDestroyed":
-      if p["targetId"] as? String == target {
-        target = nil; session = nil; frame = nil
-        send("Target.getTargets", [:]) { r in
-          let infos = ((r["result"] as? [String: Any])?["targetInfos"] as? [[String: Any]]) ?? []
-          if let pg = infos.last(where: { $0["type"] as? String == "page" }), let id = pg["targetId"] as? String {
-            self.attach(id, url: pg["url"] as? String ?? "")
-          }
+      if let deadId = p["targetId"] as? String {
+        tabs.removeAll { $0.id == deadId }
+        if deadId == activeTargetId {
+          activeTargetId = nil; session = nil; frame = nil
+          refreshTargets(autoPick: true)
         }
       }
     default: break
@@ -144,8 +340,10 @@ import Observation
 struct BrowserPanel: View {
   @State private var b = RemoteBrowser()
   @State private var field = ""
+
   var body: some View {
     VStack(spacing: 0) {
+      // Barre d'adresse
       HStack(spacing: 8) {
         Image(systemName: "globe").font(.system(size: 13.5)).foregroundColor(T.muted)
         TextField("Adresse", text: $field, onCommit: { b.navigate(field) })
@@ -154,33 +352,89 @@ struct BrowserPanel: View {
           .background(RoundedRectangle(cornerRadius: 8).fill(T.surface))
           .overlay(RoundedRectangle(cornerRadius: 8).stroke(T.border, lineWidth: 1))
         IconButton(name: "arrow.clockwise", help: "Reconnecter") { b.reconnect() }
-        Text("CDP").font(.system(size: 12.5, weight: .medium)).foregroundColor(T.muted)
+        IconButton(name: "plus", help: "Nouvel onglet") { b.newTab() }
       }
       .padding(.horizontal, 12).padding(.vertical, 8)
       .background(T.canvas)
-      Rectangle().fill(T.border).frame(height: 1)
-      ZStack {
-        T.canvas
-        if let f = b.frame {
-          Image(nsImage: f).resizable().aspectRatio(contentMode: .fit)
-        } else {
-          VStack(spacing: 10) {
-            Image(systemName: "globe").font(.system(size: 25)).foregroundColor(T.muted.opacity(0.6))
-            Text(b.status).font(.system(size: 14)).foregroundColor(T.muted).multilineTextAlignment(.center).padding(.horizontal, 24)
-            if !b.active {
-              Text("Réessayer").font(.system(size: 13.5, weight: .medium)).foregroundColor(T.text)
-                .padding(.horizontal, 12).padding(.vertical, 6)
-                .background(RoundedRectangle(cornerRadius: 8).fill(T.surfaceRaised))
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(T.borderStrong, lineWidth: 1))
-                .clickable(8, fill: false)
-                .onTapGesture { b.reconnect() }
+
+      // Sélecteur d'onglets compact
+      if !b.tabs.isEmpty {
+        Rectangle().fill(T.border).frame(height: 1)
+        ScrollView(.horizontal) {
+          HStack(spacing: 4) {
+            ForEach(b.tabs) { tab in
+              let selected = (tab.id == b.activeTargetId)
+              HStack(spacing: 6) {
+                Circle()
+                  .fill(selected ? T.accent : T.muted.opacity(0.4))
+                  .frame(width: 6, height: 6)
+                Text(tab.shortLabel)
+                  .font(.system(size: 12.5, weight: selected ? .medium : .regular))
+                  .foregroundColor(selected ? T.text : T.sideMuted)
+                  .lineLimit(1)
+                  .frame(maxWidth: 160, alignment: .leading)
+                if b.tabs.count > 1 {
+                  Image(systemName: "xmark")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundColor(T.muted)
+                    .padding(3)
+                    .contentShape(Rectangle())
+                    .onTapGesture { b.closeTab(tab.id) }
+                }
+              }
+              .padding(.horizontal, 9).padding(.vertical, 5)
+              .background(RoundedRectangle(cornerRadius: 7).fill(selected ? T.rowActive : T.surface.opacity(0.6)))
+              .overlay(RoundedRectangle(cornerRadius: 7).stroke(selected ? T.borderStrong : T.border.opacity(0.6), lineWidth: 0.75))
+              .contentShape(Rectangle())
+              .pointerStyle(.link)
+              .onTapGesture { b.selectTab(tab) }
             }
           }
+          .padding(.horizontal, 10).padding(.vertical, 6)
         }
+        .scrollIndicators(.never)
+        .background(T.canvas)
+      }
+
+      Rectangle().fill(T.border).frame(height: 1)
+
+      // Vue de la page : taille exacte du panneau, aspect fit collée en haut
+      GeometryReader { geo in
+        ZStack(alignment: .top) {
+          T.canvas
+          if let f = b.frame {
+            Image(nsImage: f)
+              .resizable()
+              .aspectRatio(contentMode: .fit)
+              .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+          } else {
+            VStack(spacing: 10) {
+              Spacer()
+              Image(systemName: "globe").font(.system(size: 25)).foregroundColor(T.muted.opacity(0.6))
+              Text(b.status).font(.system(size: 14)).foregroundColor(T.muted).multilineTextAlignment(.center).padding(.horizontal, 24)
+              if !b.active {
+                Text("Réessayer").font(.system(size: 13.5, weight: .medium)).foregroundColor(T.text)
+                  .padding(.horizontal, 12).padding(.vertical, 6)
+                  .background(RoundedRectangle(cornerRadius: 8).fill(T.surfaceRaised))
+                  .overlay(RoundedRectangle(cornerRadius: 8).stroke(T.borderStrong, lineWidth: 1))
+                  .clickable(8, fill: false)
+                  .onTapGesture { b.reconnect() }
+              }
+              Spacer()
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+          }
+        }
+        .onAppear { b.updateViewport(geo.size) }
+        .onChange(of: geo.size) { _, sz in b.updateViewport(sz) }
       }
     }
     .onAppear { b.start() }
     .onDisappear { b.stop() }
     .onChange(of: b.url) { _, u in field = u }
+    .onReceive(NotificationCenter.default.publisher(for: .browserFocusTarget)) { n in
+      let hint = (n.userInfo?["hint"] as? String) ?? ""
+      b.expectPiNavigation(hint: hint)
+    }
   }
 }

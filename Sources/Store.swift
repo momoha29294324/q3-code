@@ -96,6 +96,7 @@ enum PaletteMode: Equatable {
   var mode: String = UserDefaults.standard.string(forKey: "mode") ?? "classic"
   var vision: Bool = UserDefaults.standard.bool(forKey: "vision")
   var ctx: Int = UserDefaults.standard.object(forKey: "ctx") as? Int ?? 131072
+  var kv: String = UserDefaults.standard.string(forKey: "kv") ?? "int8"
   var serverError: String?
   var starting = false
 
@@ -321,11 +322,17 @@ enum PaletteMode: Equatable {
     if !monitor.serverUp { contextMax = c }
   }
 
-  var serverMatches: Bool {
-    monitor.serverUp && monitor.maxLen == ctx && monitor.vision == vision && (monitor.model.contains("abli") == isAbli)
+  func setKv(_ format: String) {
+    kv = format
+    UserDefaults.standard.set(format, forKey: "kv")
   }
 
-  var configLabel: String { "\(ctx / 1024)K · \(vision ? "vision" : "sans vision")" }
+  var serverMatches: Bool {
+    let kvOK = monitor.kvFormat.isEmpty || monitor.kvFormat == kv
+    return monitor.serverUp && monitor.maxLen == ctx && monitor.vision == vision && kvOK && (monitor.model.contains("abli") == isAbli)
+  }
+
+  var configLabel: String { "\(ctx / 1024)K · KV \(kv) · \(vision ? "vision" : "sans vision")" }
 
   static func shell(_ cmd: String, done: @escaping (Int32, String) -> Void) {
     let p = Process()
@@ -361,7 +368,7 @@ enum PaletteMode: Equatable {
     if serverMatches { done(true); return }
     starting = true
     serverError = nil
-    var env = "QWEN4_VISION=\(vision ? 1 : 0) QWEN4_CTX=\(ctx)"
+    var env = "QWEN4_VISION=\(vision ? 1 : 0) QWEN4_CTX=\(ctx) QWEN4_KV=\(kv)"
     if isAbli {
       env += " QWEN4_MODEL_DIR=$HOME/llm-models/splash-1.8.0/model-abli-heretic-gsq QWEN4_MODEL_NAME=local/qwen4-splash-abli-heretic-gsq"
     }
@@ -896,7 +903,7 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
   private func scheduleFlush() {
     guard !flushScheduled else { return }
     flushScheduled = true
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.022) { [weak self] in
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
       self?.flushStreamDeltas()
     }
   }
@@ -947,8 +954,14 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
       }
     case "tool_execution_start":
       flushStreamDeltas()
-      let s = Store.toolStep(id: e["toolCallId"] as? String ?? UUID().uuidString, name: e["toolName"] as? String ?? "tool", args: e["args"] as? [String: Any] ?? [:])
+      let toolName = e["toolName"] as? String ?? "tool"
+      let args = e["args"] as? [String: Any] ?? [:]
+      let s = Store.toolStep(id: e["toolCallId"] as? String ?? UUID().uuidString, name: toolName, args: args)
       mutateTurn { t in var s2 = s; s2.running = true; t.steps.append(s2) }
+      if toolName.lowercased().contains("browser") {
+        let hint = (args["target"] as? String) ?? (args["url"] as? String) ?? ""
+        NotificationCenter.default.post(name: .browserFocusTarget, object: nil, userInfo: ["hint": hint])
+      }
     case "tool_execution_end":
       flushStreamDeltas()
       let id = e["toolCallId"] as? String ?? ""

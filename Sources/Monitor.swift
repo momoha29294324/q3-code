@@ -21,12 +21,14 @@ private final class LogReader: @unchecked Sendable {
   private var prefillMs: [String: Double] = [:]
   private var model = "—"
   private var experts = "—"
+  private var kvFormat = ""
   private var reqs: [Req] = []
   private var last: Req?
 
   struct Snapshot {
     let model: String
     let experts: String
+    let kvFormat: String
     let reqs: [Req]
     let last: Req?
   }
@@ -45,14 +47,14 @@ private final class LogReader: @unchecked Sendable {
       guard let p = newestLog() else { return nil }
       var changed = false
       if p != logPath {
-        logPath = p; logOffset = 0; pending = ""; reqs = []; last = nil; prefillMs = [:]; experts = "—"; model = "—"
+        logPath = p; logOffset = 0; pending = ""; reqs = []; last = nil; prefillMs = [:]; experts = "—"; model = "—"; kvFormat = ""
         changed = true
       }
       guard let h = FileHandle(forReadingAtPath: p) else { return nil }
       defer { try? h.close() }
       let size = (try? h.seekToEnd()) ?? 0
       if size < logOffset { logOffset = 0 }
-      if size == logOffset { return changed ? Snapshot(model: model, experts: experts, reqs: reqs, last: last) : nil }
+      if size == logOffset { return changed ? Snapshot(model: model, experts: experts, kvFormat: kvFormat, reqs: reqs, last: last) : nil }
       try? h.seek(toOffset: logOffset)
       let data = h.readDataToEndOfFile()
       logOffset += UInt64(data.count)
@@ -62,7 +64,7 @@ private final class LogReader: @unchecked Sendable {
       for l in lines { if parse(l) { changed = true } }
       if reqs.count > 200 { reqs.removeFirst(reqs.count - 200) }
       if prefillMs.count > 200 { prefillMs.removeAll(keepingCapacity: false) }
-      return changed ? Snapshot(model: model, experts: experts, reqs: reqs, last: last) : nil
+      return changed ? Snapshot(model: model, experts: experts, kvFormat: kvFormat, reqs: reqs, last: last) : nil
     }
   }
 
@@ -75,6 +77,11 @@ private final class LogReader: @unchecked Sendable {
     if l.contains("Routed experts"), let a = l.range(of: "experts ("), let b = l[a.upperBound...].firstIndex(of: ")") {
       let e = String(l[a.upperBound..<b])
       if e != experts { experts = e; changed = true }
+    }
+    if let r = l.range(of: "KV cache ") {
+      let tok = l[r.upperBound...].prefix { !$0.isWhitespace && $0 != "," && $0 != "(" }
+      let fmt = String(tok).lowercased()
+      if !fmt.isEmpty && fmt != kvFormat { kvFormat = fmt; changed = true }
     }
     if let r = l.range(of: "TTFT of request ") {
       let rest = l[r.upperBound...]
@@ -111,6 +118,7 @@ private final class LogReader: @unchecked Sendable {
   var reqs: [Req] = []
   var experts = "—"
   var model = "—"
+  var kvFormat = ""
   var maxLen = 0
   var vision = false
 
@@ -150,6 +158,7 @@ private final class LogReader: @unchecked Sendable {
         guard let self else { return }
         if self.model != snap.model { self.model = snap.model }
         if self.experts != snap.experts { self.experts = snap.experts }
+        if !snap.kvFormat.isEmpty && self.kvFormat != snap.kvFormat { self.kvFormat = snap.kvFormat }
         if self.last != snap.last { self.last = snap.last }
         if self.reqs.count != snap.reqs.count { self.reqs = snap.reqs }
       }
@@ -226,6 +235,10 @@ private final class LogReader: @unchecked Sendable {
         if let id = m?["id"] as? String, !id.isEmpty {
           let clean = id.replacingOccurrences(of: "local/", with: "")
           if self.model != clean { self.model = clean }
+        }
+        if let kv = m?["kv_format"] as? String, !kv.isEmpty {
+          let cleanKv = kv.lowercased()
+          if self.kvFormat != cleanKv { self.kvFormat = cleanKv }
         }
       }
     }.resume()

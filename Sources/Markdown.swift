@@ -480,21 +480,17 @@ struct CodeBlockView: View {
   }
 }
 
-struct MarkdownView: View, Equatable {
+struct StaticMarkdownView: View, Equatable {
   let text: String
-  var fontSize: CGFloat = 15.5
-  var textColor: Color = MDCache.bodyTextColor
-  var streaming = false
+  let fontSize: CGFloat
+  let isMuted: Bool
 
-  private var isMuted: Bool { textColor != MDCache.bodyTextColor }
-
-  static func == (lhs: MarkdownView, rhs: MarkdownView) -> Bool {
-    lhs.text == rhs.text && lhs.fontSize == rhs.fontSize && lhs.streaming == rhs.streaming
+  static func == (lhs: StaticMarkdownView, rhs: StaticMarkdownView) -> Bool {
+    lhs.text == rhs.text && lhs.fontSize == rhs.fontSize && lhs.isMuted == rhs.isMuted
   }
 
   var body: some View {
-    let cache = !streaming
-    let chunks = MDCache.shared.chunks(for: text, fontSize: fontSize, muted: isMuted, cache: cache)
+    let chunks = MDCache.shared.chunks(for: text, fontSize: fontSize, muted: isMuted, cache: true)
     VStack(alignment: .leading, spacing: 12) {
       ForEach(chunks) { chunk in
         switch chunk {
@@ -504,7 +500,7 @@ struct MarkdownView: View, Equatable {
             .fixedSize(horizontal: false, vertical: true)
 
         case .code(_, let lang, let code):
-          CodeBlockView(lang: lang, code: code, streaming: streaming)
+          CodeBlockView(lang: lang, code: code, streaming: false)
 
         case .quote(_, let q):
           HStack(alignment: .top, spacing: 13) {
@@ -520,7 +516,7 @@ struct MarkdownView: View, Equatable {
             VStack(alignment: .leading, spacing: 0) {
               HStack(spacing: 0) {
                 ForEach(Array(headers.enumerated()), id: \.offset) { c, h in
-                  Text(MDCache.shared.inline(h, fontSize: 14, baseColor: MDCache.strongTextColor, cache: cache))
+                  Text(MDCache.shared.inline(h, fontSize: 14, baseColor: MDCache.strongTextColor, cache: true))
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundColor(MDCache.strongTextColor)
                     .padding(.horizontal, 13).padding(.vertical, 9)
@@ -533,7 +529,7 @@ struct MarkdownView: View, Equatable {
                 Rectangle().fill(T.border).frame(height: 1)
                 HStack(spacing: 0) {
                   ForEach(0..<headers.count, id: \.self) { c in
-                    Text(MDCache.shared.inline(c < row.count ? row[c] : "", fontSize: 14, baseColor: MDCache.bodyTextColor, cache: cache))
+                    Text(MDCache.shared.inline(c < row.count ? row[c] : "", fontSize: 14, baseColor: MDCache.bodyTextColor, cache: true))
                       .font(.system(size: 14))
                       .foregroundColor(MDCache.bodyTextColor)
                       .padding(.horizontal, 13).padding(.vertical, 8)
@@ -557,5 +553,55 @@ struct MarkdownView: View, Equatable {
       }
     }
     .textSelection(.enabled)
+  }
+}
+
+struct MarkdownView: View, Equatable {
+  let text: String
+  var fontSize: CGFloat = 15.5
+  var textColor: Color = MDCache.bodyTextColor
+  var streaming = false
+
+  private var isMuted: Bool { textColor != MDCache.bodyTextColor }
+
+  static func == (lhs: MarkdownView, rhs: MarkdownView) -> Bool {
+    lhs.text == rhs.text && lhs.fontSize == rhs.fontSize && lhs.streaming == rhs.streaming
+  }
+
+  // En streaming : sépare les paragraphes déjà terminés (mis en cache O(1), jamais recalculés)
+  // de la fin en cours d'écriture (affichée en texte brut instantané sans regex ni parser Markdown).
+  private func splitStreaming(_ s: String) -> (stable: String, tail: String) {
+    guard let r = s.range(of: "\n\n", options: .backwards) else { return ("", s) }
+    let prefix = String(s[..<r.lowerBound])
+    let fenceCount = prefix.components(separatedBy: "```").count - 1
+    if fenceCount % 2 == 1 {
+      // Bloc de code ouvert : coupe avant la dernière ouverture ```
+      if let openFence = prefix.range(of: "```", options: .backwards),
+         let before = prefix[..<openFence.lowerBound].range(of: "\n\n", options: .backwards) {
+        return (String(s[..<before.lowerBound]), String(s[before.upperBound...]))
+      }
+      return ("", s)
+    }
+    return (prefix, String(s[r.upperBound...]))
+  }
+
+  var body: some View {
+    if streaming {
+      let (stable, tail) = splitStreaming(text)
+      VStack(alignment: .leading, spacing: 12) {
+        if !stable.isEmpty {
+          StaticMarkdownView(text: stable, fontSize: fontSize, isMuted: isMuted).equatable()
+        }
+        if !tail.isEmpty {
+          Text(tail)
+            .font(.system(size: fontSize))
+            .foregroundColor(textColor)
+            .lineSpacing(6.5)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+      }
+    } else {
+      StaticMarkdownView(text: text, fontSize: fontSize, isMuted: isMuted).equatable()
+    }
   }
 }

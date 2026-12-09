@@ -978,18 +978,22 @@ struct ThoughtBlock: View, Equatable {
     lhs.st == rhs.st
   }
 
-  private var cleaned: String {
+  private var displayText: String {
+    if st.running {
+      let s = st.detail
+      if s.count > 4000 { return "…" + String(s.suffix(4000)) }
+      return s
+    }
     let raw = st.detail.trimmingCharacters(in: .whitespacesAndNewlines)
-    var out = raw
-    while out.contains("\n\n\n") { out = out.replacingOccurrences(of: "\n\n\n", with: "\n\n") }
-    return out
+    return raw.replacingOccurrences(of: "\n\n\n", with: "\n\n")
   }
 
   private var isLong: Bool {
-    cleaned.count > 360 || cleaned.components(separatedBy: "\n").count > 6
+    !st.running && (st.detail.count > 360 || st.detail.filter({ $0 == "\n" }).count > 6)
   }
 
   var body: some View {
+    let txt = displayText
     HStack(alignment: .top, spacing: 11) {
       Image(systemName: "brain")
         .font(.system(size: 13.5))
@@ -997,10 +1001,10 @@ struct ThoughtBlock: View, Equatable {
         .frame(width: 19).padding(.top, 3)
 
       VStack(alignment: .leading, spacing: 5) {
-        if cleaned.isEmpty {
+        if txt.isEmpty {
           Text("Thinking…").font(.system(size: 14.5)).foregroundColor(T.muted)
         } else {
-          Text(cleaned)
+          Text(txt)
             .font(.system(size: 14.5))
             .foregroundColor(Color(hex: 0x9C9CA3))
             .lineSpacing(4)
@@ -1008,7 +1012,7 @@ struct ThoughtBlock: View, Equatable {
             .lineLimit(full || st.running ? nil : 6)
             .fixedSize(horizontal: false, vertical: true)
 
-          if isLong && !st.running {
+          if isLong {
             HStack(spacing: 4) {
               Text(full ? "Réduire" : "Afficher tout")
               Image(systemName: full ? "chevron.up" : "chevron.down").font(.system(size: 10, weight: .semibold))
@@ -1325,7 +1329,7 @@ struct ModelPicker: View {
             }
             Spacer(minLength: 0)
           }
-          .frame(width: 316)
+          .frame(width: 344)
 
           Rectangle().fill(T.border).frame(width: 1)
 
@@ -1366,19 +1370,20 @@ struct ModelPicker: View {
             }
             .hideScrollbars()
           }
-          .frame(width: 238)
+          .frame(width: 264)
         }
         .frame(height: 332)
 
         Rectangle().fill(T.border).frame(height: 1)
 
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
+          // Contexte : 32K / 64K / 128K
           HStack(spacing: 2) {
             ForEach([(32768, "32K"), (65536, "64K"), (131072, "128K")], id: \.0) { c, l in
               Text(l)
-                .font(.system(size: 13.5, weight: s.ctx == c ? .semibold : .regular))
+                .font(.system(size: 13, weight: s.ctx == c ? .semibold : .regular))
                 .foregroundColor(s.ctx == c ? T.text : T.muted)
-                .padding(.horizontal, 10).padding(.vertical, 5)
+                .padding(.horizontal, 8.5).padding(.vertical, 5)
                 .background(RoundedRectangle(cornerRadius: 6.5).fill(s.ctx == c ? T.rowSelected : .clear))
                 .contentShape(Rectangle())
                 .pointerStyle(.link)
@@ -1389,30 +1394,53 @@ struct ModelPicker: View {
           .background(RoundedRectangle(cornerRadius: 9).fill(T.canvas))
           .overlay(RoundedRectangle(cornerRadius: 9).stroke(T.border, lineWidth: 1))
 
-          HStack(spacing: 6) {
+          // Format du cache KV : int8 / nvfp4 (QWEN4_KV)
+          HStack(spacing: 2) {
+            Text("KV")
+              .font(.system(size: 12, weight: .medium))
+              .foregroundColor(T.muted)
+              .padding(.leading, 6).padding(.trailing, 3)
+            ForEach(["int8", "nvfp4"], id: \.self) { fmt in
+              Text(fmt)
+                .font(.system(size: 13, weight: s.kv == fmt ? .semibold : .regular, design: .monospaced))
+                .foregroundColor(s.kv == fmt ? T.text : T.muted)
+                .padding(.horizontal, 8).padding(.vertical, 5)
+                .background(RoundedRectangle(cornerRadius: 6.5).fill(s.kv == fmt ? T.rowSelected : .clear))
+                .contentShape(Rectangle())
+                .pointerStyle(.link)
+                .onTapGesture { s.setKv(fmt) }
+            }
+          }
+          .padding(3)
+          .background(RoundedRectangle(cornerRadius: 9).fill(T.canvas))
+          .overlay(RoundedRectangle(cornerRadius: 9).stroke(T.border, lineWidth: 1))
+          .help("Format du cache KV (QWEN4_KV)")
+
+          // Vision
+          HStack(spacing: 5) {
             Image(systemName: s.vision ? "eye.fill" : "eye.slash")
-              .font(.system(size: 13))
+              .font(.system(size: 12.5))
               .foregroundColor(s.vision ? T.link : T.muted)
-            Text("Vision").font(.system(size: 13.5, weight: s.vision ? .medium : .regular))
+            Text("Vision").font(.system(size: 13, weight: s.vision ? .medium : .regular))
           }
           .foregroundColor(s.vision ? T.text : T.muted)
-          .padding(.horizontal, 11).padding(.vertical, 6)
+          .padding(.horizontal, 9.5).padding(.vertical, 6)
           .background(RoundedRectangle(cornerRadius: 8.5).fill(s.vision ? T.accent.opacity(0.18) : T.canvas))
           .overlay(RoundedRectangle(cornerRadius: 8.5).stroke(s.vision ? T.accent.opacity(0.5) : T.border, lineWidth: 1))
           .pointerStyle(.link)
           .onTapGesture { s.setVision(!s.vision) }
 
-          Spacer()
+          Spacer(minLength: 4)
 
-          HStack(spacing: 6) {
+          HStack(spacing: 5) {
             Circle().fill(dot).frame(width: 7, height: 7)
             Text(status).lineLimit(1)
           }
-          .font(.system(size: 13)).foregroundColor(T.muted)
+          .font(.system(size: 12.5)).foregroundColor(T.muted)
 
           if mon.serverUp {
             Text("Arrêter")
-              .font(.system(size: 13, weight: .medium))
+              .font(.system(size: 12.5, weight: .medium))
               .foregroundColor(T.error)
               .padding(.horizontal, 8).padding(.vertical, 4)
               .background(RoundedRectangle(cornerRadius: 6).fill(T.error.opacity(0.12)))
@@ -1423,7 +1451,7 @@ struct ModelPicker: View {
         .padding(.horizontal, 12).padding(.vertical, 10)
         .background(T.surface)
       }
-      .frame(width: 614)
+      .frame(width: 668)
     }
     .onKeyPress(.escape) { close(); return .handled }
   }
@@ -1473,7 +1501,8 @@ struct ModelPicker: View {
   var status: String {
     if s.starting { return "Démarrage…" }
     if !mon.serverUp { return "Arrêté · démarre au 1er message" }
-    return s.serverMatches ? "Prêt" : "Relance (\(mon.maxLen / 1024)K\(mon.vision ? " · vision" : ""))"
+    let kvPart = mon.kvFormat.isEmpty ? "" : " · \(mon.kvFormat)"
+    return s.serverMatches ? "Prêt" : "Relance (\(mon.maxLen / 1024)K\(kvPart)\(mon.vision ? " · vision" : ""))"
   }
 }
 
@@ -1930,6 +1959,7 @@ struct InfoCard: View {
   @Environment(Store.self) var s
   @Environment(QwenMonitor.self) var mon
   @State private var sys = SysStats()
+  var fullWidth = false
 
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
@@ -1985,10 +2015,10 @@ struct InfoCard: View {
       }
       .padding(.horizontal, 16).padding(.vertical, 14)
     }
-    .frame(width: 318)
+    .frame(maxWidth: fullWidth ? .infinity : 318)
     .background(RoundedRectangle(cornerRadius: 16).fill(T.surface))
     .overlay(RoundedRectangle(cornerRadius: 16).stroke(T.border, lineWidth: 1))
-    .shadow(color: .black.opacity(0.32), radius: 14, y: 4)
+    .shadow(color: .black.opacity(fullWidth ? 0.15 : 0.32), radius: fullWidth ? 6 : 14, y: fullWidth ? 2 : 4)
   }
 
   var qwenTitle: String {
@@ -2102,12 +2132,211 @@ struct ChatHeader: View {
   }
 }
 
-// ---------- Zone de conversation isolée (zéro flash d'accueil lors de la navigation entre fils) ----------
+// ---------- Contrôleur natif AppKit du défilement du fil ----------
+// - Suit automatiquement le bas par défaut pendant le streaming (scroll direct NSScrollView, 0 lag)
+// - Dès que l'utilisateur scrolle vers le haut (geste scrollWheel deltaY > 0 ou liveScroll montant),
+//   coupe immédiatement autoFollow et ne touche plus JAMAIS à la position de défilement
+// - Rallume autoFollow uniquement quand l'utilisateur revient à <= 30 px du bas ou clique « Scroll to end ».
+@MainActor final class ChatScrollController {
+  weak var scrollView: NSScrollView?
+  var autoFollow = true
+  private var isLiveScrolling = false
+  private var lastLiveDist: CGFloat = 0
+  private var showButton = false
+  var onShowButtonChange: ((Bool) -> Void)?
+
+  private var observers: [NSObjectProtocol] = []
+  private var wheelMonitor: Any?
+
+  func attach(to sv: NSScrollView) {
+    if scrollView === sv { return }
+    detach()
+    scrollView = sv
+    if sv.hasVerticalScroller { sv.hasVerticalScroller = false }
+    if sv.hasHorizontalScroller { sv.hasHorizontalScroller = false }
+    if sv.scrollerStyle != .overlay { sv.scrollerStyle = .overlay }
+    sv.verticalScroller?.alphaValue = 0
+    sv.horizontalScroller?.alphaValue = 0
+    sv.contentView.postsBoundsChangedNotifications = true
+
+    let nc = NotificationCenter.default
+    observers.append(nc.addObserver(forName: NSScrollView.willStartLiveScrollNotification, object: sv, queue: .main) { [weak self] _ in
+      Task { @MainActor in
+        guard let self, let sv = self.scrollView else { return }
+        self.isLiveScrolling = true
+        self.lastLiveDist = self.distanceFromBottom(sv)
+      }
+    })
+    observers.append(nc.addObserver(forName: NSScrollView.didLiveScrollNotification, object: sv, queue: .main) { [weak self] _ in
+      Task { @MainActor in self?.handleUserScrollProgress() }
+    })
+    observers.append(nc.addObserver(forName: NSScrollView.didEndLiveScrollNotification, object: sv, queue: .main) { [weak self] _ in
+      Task { @MainActor in
+        guard let self, let sv = self.scrollView else { return }
+        self.isLiveScrolling = false
+        let dist = self.distanceFromBottom(sv)
+        if dist <= 30 { self.autoFollow = true }
+        self.syncButton(dist: dist)
+      }
+    })
+    observers.append(nc.addObserver(forName: NSView.boundsDidChangeNotification, object: sv.contentView, queue: .main) { [weak self] _ in
+      Task { @MainActor in
+        guard let self, self.isLiveScrolling else { return }
+        self.handleUserScrollProgress()
+      }
+    })
+
+    // Détection instantanée du geste molette/trackpad AVANT même le premier frame de scroll
+    wheelMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] ev in
+      guard let self, let sv = self.scrollView, ev.window === sv.window else { return ev }
+      let pt = sv.convert(ev.locationInWindow, from: nil)
+      guard sv.bounds.contains(pt) else { return ev }
+      if ev.scrollingDeltaY > 0.5 {
+        // Utilisateur remonte dans le fil -> coupe le suivi sur-le-champ !
+        if self.autoFollow {
+          self.autoFollow = false
+          self.syncButton(dist: max(31, self.distanceFromBottom(sv)))
+        }
+      } else if ev.scrollingDeltaY < -0.5 {
+        // Utilisateur redescend -> vérifier sur la frame suivante s'il a atteint le bas (<= 30 px)
+        DispatchQueue.main.async { [weak self] in
+          guard let self, let sv = self.scrollView else { return }
+          let dist = self.distanceFromBottom(sv)
+          if dist <= 30 {
+            self.autoFollow = true
+            self.syncButton(dist: dist)
+          } else {
+            self.syncButton(dist: dist)
+          }
+        }
+      }
+      return ev
+    }
+  }
+
+  func detach() {
+    for o in observers { NotificationCenter.default.removeObserver(o) }
+    observers.removeAll()
+    if let m = wheelMonitor { NSEvent.removeMonitor(m); wheelMonitor = nil }
+    scrollView = nil
+  }
+
+  deinit {
+    for o in observers { NotificationCenter.default.removeObserver(o) }
+    if let m = wheelMonitor { NSEvent.removeMonitor(m) }
+  }
+
+  private func distanceFromBottom(_ sv: NSScrollView) -> CGFloat {
+    guard let doc = sv.documentView else { return 0 }
+    let visH = sv.contentView.bounds.height
+    let docH = doc.frame.height
+    if docH <= visH + 1 { return 0 }
+    if doc.isFlipped {
+      return max(0, (docH - visH) - sv.contentView.bounds.origin.y)
+    } else {
+      return max(0, sv.contentView.bounds.origin.y)
+    }
+  }
+
+  private func handleUserScrollProgress() {
+    guard let sv = scrollView else { return }
+    let dist = distanceFromBottom(sv)
+    if dist > lastLiveDist + 1.5 {
+      autoFollow = false
+    } else if dist <= 30 {
+      autoFollow = true
+    }
+    lastLiveDist = dist
+    syncButton(dist: dist)
+  }
+
+  private func syncButton(dist: CGFloat) {
+    let next = !autoFollow && dist > 30
+    if next != showButton {
+      showButton = next
+      onShowButtonChange?(next)
+    }
+  }
+
+  func scrollToBottomIfFollowing() {
+    guard autoFollow && !isLiveScrolling, let sv = scrollView else { return }
+    DispatchQueue.main.async { [weak self] in
+      guard let self, self.autoFollow && !self.isLiveScrolling, let sv = self.scrollView, let doc = sv.documentView else { return }
+      let visH = sv.contentView.bounds.height
+      let docH = doc.frame.height
+      guard docH > visH else { return }
+      let targetY: CGFloat = doc.isFlipped ? max(0, docH - visH) : 0
+      if abs(sv.contentView.bounds.origin.y - targetY) > 1 {
+        sv.contentView.scroll(to: NSPoint(x: 0, y: targetY))
+        sv.reflectScrolledClipView(sv.contentView)
+      }
+    }
+  }
+
+  func forceScrollToBottom() {
+    autoFollow = true
+    syncButton(dist: 0)
+    DispatchQueue.main.async { [weak self] in
+      guard let self, let sv = self.scrollView, let doc = sv.documentView else { return }
+      let visH = sv.contentView.bounds.height
+      let docH = doc.frame.height
+      guard docH > visH else { return }
+      let targetY: CGFloat = doc.isFlipped ? max(0, docH - visH) : 0
+      sv.contentView.scroll(to: NSPoint(x: 0, y: targetY))
+      sv.reflectScrolledClipView(sv.contentView)
+    }
+  }
+}
+
+private final class ChatScrollAnchorNSView: NSView {
+  weak var controller: ChatScrollController?
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    if window != nil { bindEnclosing() }
+    else { controller?.detach() }
+  }
+  override func viewDidMoveToSuperview() {
+    super.viewDidMoveToSuperview()
+    if superview != nil { bindEnclosing() }
+  }
+  func bindEnclosing() {
+    var cur: NSView? = superview
+    while let v = cur {
+      if let sv = v as? NSScrollView {
+        controller?.attach(to: sv)
+        return
+      }
+      cur = v.superview
+    }
+    DispatchQueue.main.async { [weak self] in
+      var c: NSView? = self?.superview
+      while let v = c {
+        if let sv = v as? NSScrollView { self?.controller?.attach(to: sv); return }
+        c = v.superview
+      }
+    }
+  }
+}
+
+struct ChatScrollBridge: NSViewRepresentable {
+  let controller: ChatScrollController
+  func makeNSView(context: Context) -> NSView {
+    let v = ChatScrollAnchorNSView()
+    v.controller = controller
+    return v
+  }
+  func updateNSView(_ nsView: NSView, context: Context) {
+    (nsView as? ChatScrollAnchorNSView)?.controller = controller
+  }
+}
+
+// ---------- Zone de conversation isolée (zéro flash d'accueil, suivi de défilement 100% fidèle au geste) ----------
 struct ChatArea: View {
   @Environment(Store.self) var s
   let width: CGFloat
   let onComposerFrame: (CGRect) -> Void
-  @State private var pinnedToBottom = true
+  @State private var scrollCtrl = ChatScrollController()
+  @State private var showScrollToEnd = false
 
   var body: some View {
     let pad: CGFloat = width < 680 ? 20 : 36
@@ -2161,88 +2390,87 @@ struct ChatArea: View {
       .frame(maxWidth: .infinity)
     } else {
       VStack(spacing: 0) {
-        ScrollViewReader { proxy in
-          ZStack(alignment: .bottom) {
-            ScrollView {
-              let lastId = s.items.last?.id
-              LazyVStack(alignment: .leading, spacing: 26) {
-                ForEach(s.items) { it in
-                  switch it {
-                  case .user(_, let txt, let imgs, _):
-                    HStack {
-                      Spacer(minLength: width < 680 ? 36 : 110)
-                      VStack(alignment: .trailing, spacing: 8) {
-                        if !imgs.isEmpty {
-                          HStack(spacing: 6) {
-                            ForEach(Array(imgs.enumerated()), id: \.offset) { _, img in
-                              Image(nsImage: img)
-                                .resizable().aspectRatio(contentMode: .fill)
-                                .frame(width: 96, height: 96)
-                                .clipShape(RoundedRectangle(cornerRadius: 12))
-                                .overlay(RoundedRectangle(cornerRadius: 12).stroke(T.borderStrong, lineWidth: 1))
-                            }
+        ZStack(alignment: .bottom) {
+          ScrollView {
+            let lastId = s.items.last?.id
+            LazyVStack(alignment: .leading, spacing: 26) {
+              ForEach(s.items) { it in
+                switch it {
+                case .user(_, let txt, let imgs, _):
+                  HStack {
+                    Spacer(minLength: width < 680 ? 36 : 110)
+                    VStack(alignment: .trailing, spacing: 8) {
+                      if !imgs.isEmpty {
+                        HStack(spacing: 6) {
+                          ForEach(Array(imgs.enumerated()), id: \.offset) { _, img in
+                            Image(nsImage: img)
+                              .resizable().aspectRatio(contentMode: .fill)
+                              .frame(width: 96, height: 96)
+                              .clipShape(RoundedRectangle(cornerRadius: 12))
+                              .overlay(RoundedRectangle(cornerRadius: 12).stroke(T.borderStrong, lineWidth: 1))
                           }
                         }
-                        if !txt.isEmpty {
-                          Text(txt)
-                            .font(.system(size: 15.5))
-                            .foregroundColor(T.text)
-                            .lineSpacing(4.5)
-                            .textSelection(.enabled)
-                            .padding(.horizontal, 16).padding(.vertical, 11)
-                            .background(RoundedRectangle(cornerRadius: 18).fill(T.message))
-                            .overlay(RoundedRectangle(cornerRadius: 18).stroke(T.border, lineWidth: 0.75))
-                        }
+                      }
+                      if !txt.isEmpty {
+                        Text(txt)
+                          .font(.system(size: 15.5))
+                          .foregroundColor(T.text)
+                          .lineSpacing(4.5)
+                          .textSelection(.enabled)
+                          .padding(.horizontal, 16).padding(.vertical, 11)
+                          .background(RoundedRectangle(cornerRadius: 18).fill(T.message))
+                          .overlay(RoundedRectangle(cornerRadius: 18).stroke(T.border, lineWidth: 0.75))
                       }
                     }
-                  case .turn(let t):
-                    TurnView(t: t, isLast: it.id == lastId).equatable()
                   }
+                case .turn(let t):
+                  TurnView(t: t, isLast: it.id == lastId).equatable()
                 }
-                Color.clear.frame(height: 18).id("bottom")
-                  .onAppear { pinnedToBottom = true }
-                  .onDisappear { pinnedToBottom = false }
               }
-              .frame(maxWidth: 780)
-              .padding(.horizontal, pad)
-              .padding(.top, 18)
-              .frame(maxWidth: .infinity)
+              Color.clear.frame(height: 18)
             }
-            .hideScrollbars()
-            .onChange(of: s.current?.path) { _, _ in
-              pinnedToBottom = true
-              proxy.scrollTo("bottom", anchor: .bottom)
-            }
-            .onChange(of: s.items.count) { _, _ in
-              pinnedToBottom = true
-              proxy.scrollTo("bottom", anchor: .bottom)
-            }
-            .onChange(of: s.streamTick) { _, _ in
-              if pinnedToBottom { proxy.scrollTo("bottom", anchor: .bottom) }
-            }
+            .frame(maxWidth: 780)
+            .padding(.horizontal, pad)
+            .padding(.top, 18)
+            .frame(maxWidth: .infinity)
+            .background(ChatScrollBridge(controller: scrollCtrl).allowsHitTesting(false))
+          }
+          .scrollIndicators(.never)
+          .onAppear {
+            scrollCtrl.onShowButtonChange = { show in showScrollToEnd = show }
+            scrollCtrl.forceScrollToBottom()
+          }
+          .onChange(of: s.current?.path) { _, _ in
+            scrollCtrl.forceScrollToBottom()
+          }
+          .onChange(of: s.working) { _, isWorking in
+            if isWorking { scrollCtrl.forceScrollToBottom() }
+          }
+          .onChange(of: s.items.count) { _, _ in
+            scrollCtrl.scrollToBottomIfFollowing()
+          }
+          .onChange(of: s.streamTick) { _, _ in
+            scrollCtrl.scrollToBottomIfFollowing()
+          }
 
-            if !pinnedToBottom && !s.items.isEmpty {
-              Button(action: {
-                pinnedToBottom = true
-                withAnimation(.easeOut(duration: 0.16)) { proxy.scrollTo("bottom", anchor: .bottom) }
-              }) {
-                HStack(spacing: 6) {
-                  Image(systemName: "chevron.down")
-                    .font(.system(size: 11, weight: .semibold))
-                  Text("Scroll to end")
-                    .font(.system(size: 12.5, weight: .medium))
-                }
-                .foregroundColor(T.textSecondary)
-                .padding(.horizontal, 12).padding(.vertical, 7)
-                .background(Capsule().fill(T.surfaceRaised))
-                .overlay(Capsule().stroke(T.borderStrong, lineWidth: 1))
-                .shadow(color: .black.opacity(0.5), radius: 10, y: 3)
+          if showScrollToEnd && !s.items.isEmpty {
+            Button(action: { scrollCtrl.forceScrollToBottom() }) {
+              HStack(spacing: 6) {
+                Image(systemName: "chevron.down")
+                  .font(.system(size: 11, weight: .semibold))
+                Text("Scroll to end")
+                  .font(.system(size: 12.5, weight: .medium))
               }
-              .buttonStyle(.plain)
-              .pointerStyle(.link)
-              .padding(.bottom, 12)
-              .transition(.opacity.combined(with: .scale(scale: 0.94)))
+              .foregroundColor(T.textSecondary)
+              .padding(.horizontal, 12).padding(.vertical, 7)
+              .background(Capsule().fill(T.surfaceRaised))
+              .overlay(Capsule().stroke(T.borderStrong, lineWidth: 1))
+              .shadow(color: .black.opacity(0.5), radius: 10, y: 3)
             }
+            .buttonStyle(.plain)
+            .pointerStyle(.link)
+            .padding(.bottom, 12)
+            .transition(.opacity.combined(with: .scale(scale: 0.94)))
           }
         }
 
@@ -2275,7 +2503,7 @@ struct OverlaysLayer: View {
       }
 
       if s.showPicker {
-        let pickerW: CGFloat = 614
+        let pickerW: CGFloat = 668
         let idealX = composerFrame == .zero ? (rootSize.width - pickerW) / 2 : (composerFrame.maxX - pickerW)
         let x = max(12, min(rootSize.width - pickerW - 12, idealX))
         ZStack(alignment: .topLeading) {
@@ -2358,14 +2586,17 @@ struct MainView: View {
           ChatHeader(showSidebar: $showSidebar, showInfo: $showInfo, showBrowser: $showBrowser)
           HStack(spacing: 0) {
             ZStack(alignment: .topTrailing) {
+              // Quand le navigateur est ouvert, la carte d'infos passe AU-DESSUS du navigateur, jamais par-dessus le fil.
+              let floatInfoOnChat = showInfo && !showBrowser
+              let effectiveChatW = (floatInfoOnChat && !wide) ? max(400, chatW - infoColW) : chatW
               ChatArea(
-                width: showInfo && !wide ? max(400, chatW - infoColW) : chatW,
+                width: effectiveChatW,
                 onComposerFrame: updateComposerFrame
               )
-              .frame(width: showInfo && !wide ? max(400, chatW - infoColW) : chatW)
+              .frame(width: effectiveChatW)
               .frame(maxWidth: .infinity, alignment: .leading)
 
-              if showInfo {
+              if floatInfoOnChat {
                 InfoCard()
                   .padding(.top, 8).padding(.trailing, 14)
                   .transition(.opacity.combined(with: .move(edge: .trailing)))
@@ -2375,7 +2606,15 @@ struct MainView: View {
 
             if showBrowser {
               Rectangle().fill(T.border).frame(width: 1)
-              BrowserPanel()
+              VStack(spacing: 0) {
+                if showInfo {
+                  InfoCard(fullWidth: true)
+                    .padding(.horizontal, 10).padding(.vertical, 8)
+                  Rectangle().fill(T.border).frame(height: 1)
+                }
+                BrowserPanel()
+              }
+              .frame(width: browserW)
             }
           }
         }
