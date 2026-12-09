@@ -2259,7 +2259,7 @@ struct ChatHeader: View {
   }
 
   func scrollToBottomIfFollowing() {
-    guard autoFollow && !isLiveScrolling, let sv = scrollView else { return }
+    guard autoFollow && !isLiveScrolling, scrollView != nil else { return }
     DispatchQueue.main.async { [weak self] in
       guard let self, self.autoFollow && !self.isLiveScrolling, let sv = self.scrollView, let doc = sv.documentView else { return }
       let visH = sv.contentView.bounds.height

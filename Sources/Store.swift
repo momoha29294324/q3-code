@@ -93,7 +93,8 @@ enum PaletteMode: Equatable {
   var contextMax = 131072
   var piError: String?
   var search = ""
-  var mode: String = UserDefaults.standard.string(forKey: "mode") ?? "classic"
+  // Toujours démarrer en « classic » : ne jamais lancer la VM sans clic explicite sur Qwen4 abliterated.
+  var mode: String = "classic"
   var vision: Bool = UserDefaults.standard.bool(forKey: "vision")
   var ctx: Int = UserDefaults.standard.object(forKey: "ctx") as? Int ?? 131072
   var kv: String = UserDefaults.standard.string(forKey: "kv") ?? "int8"
@@ -130,6 +131,7 @@ enum PaletteMode: Equatable {
   @ObservationIgnored private var pendingTextDelta = ""
   @ObservationIgnored private var pendingThinkingDelta = ""
   @ObservationIgnored private var flushScheduled = false
+  @ObservationIgnored private var startedVMByApp = false
 
   var isAbli: Bool { mode == "abli" }
   var sessionsDir: String { NSHomeDirectory() + "/.pi/agent/sessions" }
@@ -300,15 +302,50 @@ enum PaletteMode: Equatable {
   func setMode(_ m: String) {
     guard m != mode else { return }
     mode = m
-    UserDefaults.standard.set(m, forKey: "mode")
     current = nil; loadingThread = false; items = []; threads = []; contextUsed = 0
     itemsCache.removeAll(keepingCapacity: false)
     cacheOrder.removeAll(keepingCapacity: false)
     MDCache.shared.purge()
     scheduleMemoryTrim()
-    startPi(cwd: cwd)
-    if isAbli { DispatchQueue.main.asyncAfter(deadline: .now() + 4) { self.loadThreads() } }
-    else { loadThreads() }
+
+    if isAbli {
+      // Vérifie si la VM tourne déjà avant de la démarrer : on ne l'éteindra que si c'est Q3 Code qui l'a allumée.
+      pi.stop()
+      Store.shell("limactl list --format '{{.Status}}' qwen-sandbox 2>/dev/null") { [weak self] _, out in
+        guard let self, self.isAbli else { return }
+        let alreadyRunning = out.trimmingCharacters(in: .whitespacesAndNewlines) == "Running"
+        if !alreadyRunning { self.startedVMByApp = true }
+        self.startPi(cwd: self.cwd)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+          guard let self, self.isAbli else { return }
+          self.loadThreads()
+        }
+      }
+    } else {
+      startPi(cwd: cwd)
+      loadThreads()
+      stopVMIfStartedByApp()
+    }
+  }
+
+  func stopVMIfStartedByApp(detached: Bool = false) {
+    guard startedVMByApp else { return }
+    startedVMByApp = false
+    if detached {
+      let p = Process()
+      p.executableURL = URL(fileURLWithPath: "/bin/zsh")
+      p.arguments = ["-lc", "export PATH=$HOME/.local/bin:/opt/homebrew/bin:$PATH; nohup limactl stop qwen-sandbox >/dev/null 2>&1 </dev/null &"]
+      try? p.run()
+    } else {
+      Store.shell("limactl stop qwen-sandbox >/dev/null 2>&1") { [weak self] code, _ in
+        if code == 0 { self?.showToast("VM qwen-sandbox arrêtée") }
+      }
+    }
+  }
+
+  func handleAppWillTerminate() {
+    pi.stop()
+    stopVMIfStartedByApp(detached: true)
   }
 
   func setVision(_ v: Bool) {

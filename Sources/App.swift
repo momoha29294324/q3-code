@@ -10,6 +10,7 @@ extension Notification.Name {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+  weak var store: Store?
   func applicationDidFinishLaunching(_ n: Notification) {
     URLCache.shared.memoryCapacity = 0
     URLCache.shared.diskCapacity = 0
@@ -26,6 +27,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   func applicationDidResignActive(_ n: Notification) {
     DispatchQueue.global(qos: .utility).async { malloc_zone_pressure_relief(nil, 0) }
   }
+  func applicationWillTerminate(_ n: Notification) {
+    MainActor.assumeIsolated {
+      store?.handleAppWillTerminate()
+    }
+  }
   func applicationShouldTerminateAfterLastWindowClosed(_ s: NSApplication) -> Bool { true }
 }
 
@@ -39,6 +45,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         .environment(store)
         .environment(store.monitor)
         .frame(minWidth: 960, minHeight: 620)
+        .onAppear { delegate.store = store }
     }
     .windowStyle(.hiddenTitleBar)
     .commands {
