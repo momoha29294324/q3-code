@@ -979,8 +979,9 @@ struct ThoughtBlock: View, Equatable {
 
   private var displayText: String {
     if st.running {
+      // Seulement la fin : le bloc est de hauteur fixe et collé en bas, le début coupé est caché (pas de saut de mise en page)
       let s = st.detail
-      if s.count > 4000 { return "…" + String(s.suffix(4000)) }
+      if s.count > 2400 { return String(s.suffix(2400)) }
       return s
     }
     let raw = st.detail.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1003,13 +1004,27 @@ struct ThoughtBlock: View, Equatable {
         if txt.isEmpty {
           Text("Thinking…").font(.system(size: 14.5)).foregroundColor(T.muted)
         } else {
-          Text(txt)
-            .font(.system(size: 14.5))
-            .foregroundColor(Color(hex: 0x9C9CA3))
-            .lineSpacing(4)
-            .textSelection(.enabled)
-            .lineLimit(full || st.running ? nil : 6)
-            .fixedSize(horizontal: false, vertical: true)
+          if st.running {
+            // Pendant la réflexion : fenêtre fixe de ~7 lignes, ancrée en bas, fondu en haut.
+            // Le texte s'ajoute en bas et remonte ; la coupe du début reste hors champ, donc rien ne « twitch ».
+            Text(txt)
+              .font(.system(size: 14.5))
+              .foregroundColor(Color(hex: 0x9C9CA3))
+              .lineSpacing(4)
+              .fixedSize(horizontal: false, vertical: true)
+              .frame(maxWidth: .infinity, minHeight: 0, maxHeight: 150, alignment: .bottomLeading)
+              .clipped()
+              .mask(LinearGradient(colors: [.clear, .black, .black], startPoint: .top, endPoint: UnitPoint(x: 0.5, y: 0.35)))
+              .transaction { $0.animation = nil }
+          } else {
+            Text(txt)
+              .font(.system(size: 14.5))
+              .foregroundColor(Color(hex: 0x9C9CA3))
+              .lineSpacing(4)
+              .textSelection(.enabled)
+              .lineLimit(full ? nil : 6)
+              .fixedSize(horizontal: false, vertical: true)
+          }
 
           if isLong {
             HStack(spacing: 4) {
