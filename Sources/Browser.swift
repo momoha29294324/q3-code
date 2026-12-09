@@ -19,7 +19,7 @@ struct BrowserTab: Identifiable, Equatable {
 }
 
 // Vue en direct du Chrome distant (CDP 127.0.0.1:9333 via tunnel SSH).
-// - Adapte automatiquement la taille de Chrome au panneau (Emulation.setDeviceMetricsOverride + setScrollbarsHidden)
+// - Vue passive : ne change jamais la taille de l'onglet de l'agent ; l'image est ajustée au panneau
 // - Sélecteur d'onglets + suivi automatique de l'onglet ouvert par les outils navigateur de Pi.
 @Observable @MainActor final class RemoteBrowser {
   var frame: NSImage?
@@ -241,13 +241,10 @@ struct BrowserTab: Identifiable, Equatable {
     let maxW = max(320, Int(Double(w) * scale))
     let maxH = max(240, Int(Double(h) * scale))
 
-    send("Emulation.setDeviceMetricsOverride", [
-      "width": w,
-      "height": h,
-      "deviceScaleFactor": scale,
-      "mobile": false,
-    ], session: s)
-    send("Emulation.setScrollbarsHidden", ["hidden": true], session: s)
+    // Vue PASSIVE : on ne change jamais la taille de l'onglet, c'est le navigateur de l'agent
+    // (forcer la taille du panneau faussait les captures de Qwen : page en portrait étroit).
+    // On efface une éventuelle ancienne surcharge laissée par une version précédente.
+    send("Emulation.clearDeviceMetricsOverride", [:], session: s)
     send("Page.stopScreencast", [:], session: s)
     send("Page.startScreencast", [
       "format": "jpeg",
