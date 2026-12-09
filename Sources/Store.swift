@@ -138,6 +138,10 @@ enum PaletteMode: Equatable {
   @ObservationIgnored private var piSession: String? = nil   // fil chargé dans Pi (nil = session neuve ou inconnue)
   @ObservationIgnored private var piFresh = true              // Pi est sur une session neuve et vide
   @ObservationIgnored private var compacting = false          // Pi compacte le fil en cours (working est vrai aussi)
+  // Run dont le message n'est pas encore parti vers Pi (Qwen démarre, ou Pi se prépare) : « Arrêter » l'annule.
+  @ObservationIgnored private var runSeq = 0
+  @ObservationIgnored private var pendingRun: Int? = nil
+  @ObservationIgnored private var serverWaiters: [(Bool) -> Void] = []
 
   let monitor = QwenMonitor()
   @ObservationIgnored let autoSettleDays = 3.0
@@ -442,6 +446,8 @@ enum PaletteMode: Equatable {
 
   func ensureServer(_ done: @escaping (Bool) -> Void) {
     if serverMatches { done(true); return }
+    // Un démarrage est déjà en cours : on l'attend. Jamais deux chargements de Qwen en même temps (RAM).
+    if starting { serverWaiters.append(done); return }
     starting = true
     serverError = nil
     var env = "QWEN4_VISION=\(vision ? 1 : 0) QWEN4_CTX=\(ctx) QWEN4_KV=\(kv)"
@@ -451,8 +457,18 @@ enum PaletteMode: Equatable {
     Store.shell("services-pause >/dev/null 2>&1; \(env) $HOME/llm-models/qwen4-serve.sh 128k") { [weak self] code, out in
       guard let self else { return }
       self.starting = false
-      if code == 0 { self.monitor.fetchModels(); done(true) }
-      else { self.serverError = String(out.suffix(800)); done(false) }
+      let waiters = self.serverWaiters
+      self.serverWaiters.removeAll()
+      if code == 0 {
+        self.monitor.fetchModels()
+        done(true)
+        // Ceux qui attendaient revérifient (la config a pu changer entre-temps) : au pire un 2e démarrage, à la suite.
+        for w in waiters { self.ensureServer(w) }
+      } else {
+        self.serverError = String(out.suffix(800))
+        done(false)
+        for w in waiters { w(false) }
+      }
     }
   }
 
@@ -910,6 +926,7 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
   private func endRun() {
     working = false
     compacting = false
+    pendingRun = nil
     parked = Parked()
   }
 
@@ -1065,16 +1082,23 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
     items.append(.turn(Turn()))
     working = true
     turnStart = Date()
+    runSeq &+= 1
+    let run = runSeq
+    pendingRun = run
 
     let go = { [weak self] in
-      guard let self else { return }
+      // Annulé par « Arrêter » pendant le démarrage de Qwen : on n'envoie rien.
+      guard let self, self.pendingRun == run else { return }
       self.preparePi(for: target, cwd: targetCwd, thinking: self.liveThinking) { [weak self] ok, err in
-        guard let self else { return }
+        // Annulé pendant que Pi se préparait.
+        guard let self, self.pendingRun == run else { return }
         guard ok else {
           self.mutateTurn { $0.working = false; $0.end = Date(); $0.answer = "⚠️ " + err }
           self.endRun()
           return
         }
+        // Le message part maintenant : à partir d'ici, « Arrêter » passe par abort.
+        self.pendingRun = nil
         self.piFresh = false
         self.pi.send(cmd) { [weak self] r in
           guard let self else { return }
@@ -1096,7 +1120,8 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
     mutateTurn { $0.steps.append(Step(id: "server", kind: "server", verb: "Starting", title: "\(label)…", running: true)) }
     let t0 = Date()
     ensureServer { [weak self] ok in
-      guard let self else { return }
+      // Annulé pendant le démarrage : le tour a déjà été clos par stop(), on n'y touche plus.
+      guard let self, self.pendingRun == run else { return }
       self.mutateTurn { t in
         if let i = t.steps.firstIndex(where: { $0.id == "server" }) {
           t.steps[i].running = false
@@ -1151,6 +1176,24 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
 
   // Arrête le travail en cours, quel que soit le fil affiché.
   func stop() {
+    if pendingRun != nil {
+      // Le message n'est pas encore parti (Qwen démarre ou Pi se prépare) : on annule l'envoi.
+      // Le chargement de Qwen continue : le serveur sera prêt pour le prochain message.
+      pendingRun = nil
+      mutateTurn { t in
+        if let i = t.steps.firstIndex(where: { $0.id == "server" && $0.running }) {
+          t.steps[i].running = false
+          t.steps[i].verb = "Cancelled"
+          t.steps[i].title = "Envoi annulé — Qwen finit de démarrer en arrière-plan"
+        }
+        t.working = false
+        t.end = Date()
+        if t.answer.isEmpty { t.answer = "Arrêté avant l'envoi : ce message n'a pas été transmis à Qwen." }
+      }
+      endRun()
+      showToast("Envoi annulé")
+      return
+    }
     pi.send(["type": "clear_queue"]) { [weak self] _ in
       self?.pi.send(["type": "abort"])
     }
