@@ -666,7 +666,8 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
                   for b in (m["content"] as? [[String: Any]]) ?? [] {
                     switch b["type"] as? String {
                     case "thinking":
-                      if let s = b["thinking"] as? String, !s.isEmpty { thoughts.append(cap(s, limit: 32_000)) }
+                      // Réflexion complète (pas de coupe à 32 000 caractères) : l'affichage la découpe déjà par morceaux.
+                      if let s = b["thinking"] as? String, !s.isEmpty { thoughts.append(s) }
                     case "text":
                       if let s = b["text"] as? String, !s.isEmpty { texts.append(s) }
                     case "toolCall":
