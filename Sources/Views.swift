@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 // ---------- helpers ----------
 func ago(_ d: Date) -> String {
   let s = Date().timeIntervalSince(d)
-  if s < 60 { return "now" }
+  if s < 60 { return "just now" }
   if s < 3600 { return "\(Int(s / 60))m" }
   if s < 86400 { return "\(Int(s / 3600))h" }
   return "\(Int(s / 86400))d"
@@ -200,77 +200,113 @@ func zoomWindow() {
   (NSApp.keyWindow ?? NSApp.windows.first)?.zoom(nil)
 }
 
-// Pastilles de projet façon T3 (initiales colorées).
+// Pastilles de projet de T3 (ProjectMonogram + projectMonogram + projectColor).
+// Initiales : 1re lettre du 1er mot + (1er chiffre du 1er mot, sinon 1re lettre du dernier mot, sinon dernière lettre).
 func initials(_ name: String) -> String {
-  let w = name.split(whereSeparator: { " -_.".contains($0) }).filter { !$0.isEmpty }
-  if w.count >= 2 { return (String(w.first!.prefix(1)) + String(w.last!.prefix(1))).uppercased() }
-  guard let f = name.first, let l = name.last else { return "?" }
-  return (String(f) + String(l)).uppercased()
+  let words = name.precomposedStringWithCompatibilityMapping.trimmingCharacters(in: .whitespaces)
+    .split(whereSeparator: { !($0.isLetter || $0.isNumber) }).map(String.init)
+  guard let firstWord = words.first, let first = firstWord.first else { return "PR" }
+  let second: Character =
+    firstWord.dropFirst().first(where: { $0.isNumber })
+      ?? (words.count > 1 ? words.last!.first : firstWord.last)
+      ?? first
+  return String(String(first).uppercased().prefix(1)) + String(String(second).uppercased().prefix(1))
 }
 
-let badgeColors: [UInt32] = [0xFF9F43, 0x4ADE80, 0xC084FC, 0xF87171, 0xE879F9, 0xA78BFA, 0x60A5FA, 0x2DD4BF, 0xFBBF24]
+// index = (index × 31 + point de code) mod 18, sur le nom en minuscules.
 func badgeColor(_ s: String) -> Color {
-  var h: UInt32 = 5381
-  for c in s.unicodeScalars { h = (h &* 33) &+ c.value }
-  return Color(hex: badgeColors[Int(h % UInt32(badgeColors.count))])
+  let seed = s.precomposedStringWithCompatibilityMapping.trimmingCharacters(in: .whitespaces).lowercased()
+  var index = 0
+  for u in (seed.isEmpty ? "project" : seed).unicodeScalars {
+    index = (index * 31 + Int(u.value)) % T.projectColors.count
+  }
+  return Color(hex: T.projectColors[index])
 }
 
 struct ProjectBadge: View {
   let path: String
   var compact = false
+  var size: CGFloat = 16   // T3 : size-4
   var body: some View {
     let n = projectName(path)
-    let w: CGFloat = compact ? 20 : 24
-    let h: CGFloat = compact ? 19 : 22
     if n == "No project" {
-      Image(systemName: "square.dashed")
-        .font(.system(size: compact ? 13 : 14.5))
-        .foregroundColor(T.sideMuted)
-        .frame(width: w, height: h)
+      Image(systemName: "folder")
+        .font(.system(size: size * 0.8))
+        .foregroundColor(T.sidebarIcon)
+        .frame(width: size, height: size)
     } else {
       let c = badgeColor(n)
-      Text(initials(n))
-        .font(.system(size: compact ? 9.5 : 10.5, weight: .bold, design: .monospaced))
+      let txt = initials(n)
+      Text(txt)
+        .font(.system(size: size * 8.25 / 16, weight: .bold, design: .monospaced))
+        .tracking(txt.count == 1 ? 0 : -0.2)
         .foregroundColor(c)
-        .frame(width: w, height: h)
-        .background(RoundedRectangle(cornerRadius: compact ? 5 : 6).fill(c.opacity(0.16)))
-        .overlay(RoundedRectangle(cornerRadius: compact ? 5 : 6).stroke(c.opacity(0.24), lineWidth: 0.5))
+        .frame(width: size, height: size)
+        .background(RoundedRectangle(cornerRadius: size * 0.25).fill(c.opacity(0.14)))
     }
   }
 }
 
+// Bouton icône de T3 (Button variant « ghost », taille « icon-sm ») : 28 px, rayon 8, icône 16 px en
+// muted-foreground ; survol et état enfoncé : fond --accent (blanc 4 %) ; léger rétrécissement au clic.
 struct IconButton: View {
   let name: String
   var help = ""
   var active = false
-  var size: CGFloat = 14.5
+  var size: CGFloat = 14
   var action: () -> Void = {}
   @State private var hover = false
   var body: some View {
     Button(action: action) {
       Image(systemName: name)
-        .font(.system(size: size, weight: .medium))
-        .foregroundColor(active ? T.text : (hover ? T.text : T.sideMuted))
-        .frame(width: 29, height: 29)
-        .background(RoundedRectangle(cornerRadius: 7).fill(active ? T.rowActive : (hover ? T.rowHover : .clear)))
+        .font(.system(size: size, weight: .regular))
+        .foregroundColor(active || hover ? T.text : T.muted)
+        .frame(width: 28, height: 28)
+        .background(RoundedRectangle(cornerRadius: R.control).fill(active || hover ? T.accentFill : .clear))
     }
-    .buttonStyle(.plain)
+    .buttonStyle(PressScaleStyle())
     .onHover { hover = $0 }
     .pointerStyle(.link)
     .help(help)
   }
 }
 
-// Panneau flottant façon T3 Code.
+// Flèche du bouton Envoyer de T3 (SVG 14×14 : « M7 11.5V2.5 M7 2.5L3 6.5 M7 2.5L11 6.5 »).
+struct SendArrow: Shape {
+  func path(in r: CGRect) -> Path {
+    let k = r.width / 14
+    var p = Path()
+    p.move(to: CGPoint(x: r.minX + 7 * k, y: r.minY + 11.5 * k))
+    p.addLine(to: CGPoint(x: r.minX + 7 * k, y: r.minY + 2.5 * k))
+    p.move(to: CGPoint(x: r.minX + 7 * k, y: r.minY + 2.5 * k))
+    p.addLine(to: CGPoint(x: r.minX + 3 * k, y: r.minY + 6.5 * k))
+    p.move(to: CGPoint(x: r.minX + 7 * k, y: r.minY + 2.5 * k))
+    p.addLine(to: CGPoint(x: r.minX + 11 * k, y: r.minY + 6.5 * k))
+    return p
+  }
+}
+
+// T3 : [&:active]:scale-[0.97] sur les boutons.
+struct PressScaleStyle: ButtonStyle {
+  func makeBody(configuration: Configuration) -> some View {
+    configuration.label.scaleEffect(configuration.isPressed ? 0.97 : 1)
+  }
+}
+
+// Panneau flottant de T3 (menus : « dropdown-glass ») : verre --popover ≈ 84 % avec flou de 16 px,
+// bordure foreground à 10 %, rayon 8 (rounded-lg), ombre 0 18px 44px -18px noir 80 %.
 struct Panel<C: View>: View {
   let content: C
   init(@ViewBuilder _ c: () -> C) { content = c() }
   var body: some View {
     content
-      .background(RoundedRectangle(cornerRadius: 14).fill(T.surfaceOverlay))
-      .overlay(RoundedRectangle(cornerRadius: 14).stroke(T.borderStrong, lineWidth: 1))
-      .clipShape(RoundedRectangle(cornerRadius: 14))
-      .shadow(color: .black.opacity(0.65), radius: 24, y: 10)
+      .background(
+        RoundedRectangle(cornerRadius: R.lg).fill(T.surfaceOverlay.opacity(0.84))
+          .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: R.lg))
+      )
+      .overlay(RoundedRectangle(cornerRadius: R.lg).strokeBorder(T.text.opacity(0.10), lineWidth: 1))
+      .clipShape(RoundedRectangle(cornerRadius: R.lg))
+      .shadow(color: .black.opacity(0.6), radius: 22, y: 14)
   }
 }
 
@@ -862,6 +898,7 @@ struct CommandPalette: View {
 struct Sidebar: View {
   @Environment(Store.self) var s
   @FocusState private var searchFocus: Bool
+  @State private var searchHover = false
 
   var visible: [ThreadInfo] {
     let q = s.search
@@ -883,106 +920,105 @@ struct Sidebar: View {
     let settled = vis.filter { s.isSettled($0) && !workingPaths.contains($0.path) }
 
     VStack(alignment: .leading, spacing: 0) {
-      // En-tête aligné avec les feux tricolores macOS
-      HStack(spacing: 8) {
-        Spacer().frame(width: 70)
-        Q3Mark(size: 18)
-        Text("Q3 Code").font(.system(size: 15.5, weight: .semibold)).foregroundColor(T.text)
+      // Barre de titre (T3 : 52 px). Après les feux tricolores : la marque puis « Code » estompé
+      // (T3 SidebarBrandMark : text-sm font-medium tracking-tight, « Code » en muted-foreground).
+      HStack(spacing: 6) {
+        Spacer().frame(width: 76)
+        Q3Mark(size: 16)
+        Text("Code").font(.system(size: 14, weight: .medium)).tracking(-0.35).foregroundColor(T.muted)
         Spacer()
       }
-      .frame(height: 48)
+      .frame(height: 52)
       .contentShape(Rectangle())
       .onTapGesture(count: 2) { zoomWindow() }
 
-      // Barre de recherche + boutons Projets / Nouveau fil (modal Projets T3)
-      HStack(spacing: 6) {
-        HStack(spacing: 7) {
-          Image(systemName: "magnifyingglass").font(.system(size: 13.5)).foregroundColor(T.muted)
-          TextField("Search", text: $store.search)
+      // T3 SidebarThreadHeader : recherche (h-8, rounded-md, px-2) + boutons icône de 28 px. SidebarHeader : p-2.
+      HStack(spacing: 4) {
+        HStack(spacing: 8) {
+          Image(systemName: "magnifyingglass")
+            .font(.system(size: 13, weight: .medium))
+            .foregroundColor(searchFocus || searchHover ? T.sidebarText : T.sidebarIcon)
+            .frame(width: 16, height: 16)
+          TextField("", text: $store.search, prompt: Text("Search").foregroundColor(T.sideMuted))
             .textFieldStyle(.plain)
-            .font(.system(size: 14.5))
-            .foregroundColor(T.text)
+            .font(.system(size: 14, weight: .medium))
+            .foregroundColor(T.sidebarText)
             .focused($searchFocus)
           if !s.search.isEmpty {
-            Image(systemName: "xmark.circle.fill").font(.system(size: 13)).foregroundColor(T.muted)
-              .pointerStyle(.link).onTapGesture { s.search = "" }
+            Image(systemName: "xmark")
+              .font(.system(size: 9.5, weight: .semibold))
+              .foregroundColor(T.sideMuted)
+              .frame(width: 20, height: 20)
+              .clickable(R.md)
+              .onTapGesture { s.search = "" }
           }
         }
-        .padding(.horizontal, 9).padding(.vertical, 6)
-        .background(RoundedRectangle(cornerRadius: 8).fill(searchFocus ? T.surface : .clear))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(searchFocus ? T.borderStrong : .clear, lineWidth: 1))
+        .padding(.horizontal, 8)
+        .frame(height: 32)
+        .background(RoundedRectangle(cornerRadius: R.md).fill(searchFocus || searchHover ? T.rowHover : .clear))
+        .overlay(RoundedRectangle(cornerRadius: R.md).strokeBorder(searchFocus ? T.accent.opacity(0.7) : .clear, lineWidth: 1))
+        .onHover { searchHover = $0 }
 
         if !s.isAbli {
-          IconButton(name: "folder", help: "Projets", active: s.showProjectMenu || s.projectFilter != nil) {
+          SidebarIconButton(name: "folder", help: "Projets", active: s.showProjectMenu || s.projectFilter != nil) {
             s.showPicker = false
             s.paletteMode = nil
             withAnimation(.easeOut(duration: 0.14)) { s.showProjectMenu.toggle() }
           }
         }
-        IconButton(name: "square.and.pencil", help: "Nouveau fil (⌘N)") {
+        SidebarIconButton(name: "square.and.pencil", help: "Nouveau fil (⌘N)") {
           s.openNewThreadModal()
         }
       }
-      .padding(.horizontal, 10).padding(.bottom, 8)
+      .padding(8)
 
       // Filtre projet actif
       if let f = s.projectFilter, !s.isAbli {
         HStack(spacing: 8) {
-          ProjectBadge(path: f, compact: true)
-          Text(f.isEmpty ? "No project" : projectName(f)).font(.system(size: 13.5, weight: .medium)).foregroundColor(T.text).lineLimit(1)
+          ProjectBadge(path: f)
+          Text(f.isEmpty ? "No project" : projectName(f)).font(.system(size: 14, weight: .medium)).foregroundColor(T.sidebarText).lineLimit(1)
           Spacer()
-          Image(systemName: "xmark").font(.system(size: 10.5, weight: .bold)).foregroundColor(T.muted)
-            .frame(width: 20, height: 20).clickable(5).onTapGesture { s.projectFilter = nil }
+          Image(systemName: "xmark").font(.system(size: 9.5, weight: .semibold)).foregroundColor(T.sideMuted)
+            .frame(width: 20, height: 20).clickable(R.md).onTapGesture { s.projectFilter = nil }
         }
-        .padding(.horizontal, 10).padding(.vertical, 5.5)
-        .background(RoundedRectangle(cornerRadius: 8).fill(T.surface))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(T.border, lineWidth: 1))
-        .padding(.horizontal, 10).padding(.bottom, 8)
+        .padding(.horizontal, 10)
+        .frame(height: 32)
+        .background(RoundedRectangle(cornerRadius: R.control).fill(T.rowSelected))
+        .padding(.horizontal, 8).padding(.bottom, 4)
       }
 
       if s.isAbli {
         HStack(spacing: 6) {
-          Image(systemName: "shippingbox").font(.system(size: 12.5))
-          Text("Sandbox VM · fils de l'agent").font(.system(size: 13, weight: .medium))
+          Image(systemName: "shippingbox").font(.system(size: 12))
+          Text("Sandbox VM · fils de l'agent").font(.system(size: 12, weight: .medium))
         }
-        .foregroundColor(T.warning)
-        .padding(.horizontal, 14).padding(.bottom, 8)
+        .foregroundColor(T.warningText)
+        .padding(.horizontal, 18).padding(.bottom, 6)
       }
 
-      // Liste des fils (Working → Actifs → Settled dépliable dessous)
+      // Liste des fils (T3 : Working → actifs → Settled repliable), cartes de 78 px séparées de 2 px.
       ScrollView {
-        LazyVStack(alignment: .leading, spacing: 2) {
+        LazyVStack(alignment: .leading, spacing: 0) {
           if !working.isEmpty {
-            sectionHeader("Working", count: working.count)
+            shelfHeader("Working", count: working.count, expanded: true, toggle: nil)
             ForEach(working) { row($0, settled: false, working: true) }
           }
 
           if active.isEmpty && working.isEmpty && settled.isEmpty {
-            VStack(spacing: 6) {
-              Text(s.search.isEmpty ? "Aucun fil pour l'instant" : "Aucun résultat")
-                .font(.system(size: 14)).foregroundColor(T.muted)
-            }
-            .frame(maxWidth: .infinity).padding(.top, 40)
+            Text(s.search.isEmpty ? "Aucun fil pour l'instant" : "Aucun résultat")
+              .font(.system(size: 12)).foregroundColor(T.sideMuted)
+              .frame(maxWidth: .infinity).padding(.top, 40)
           } else {
             ForEach(active) { row($0, settled: false, working: false) }
           }
 
           if !settled.isEmpty {
-            Rectangle().fill(T.border).frame(height: 1).padding(.horizontal, 6).padding(.top, 10).padding(.bottom, 4)
-            HStack(spacing: 6) {
-              Text("Settled").foregroundColor(T.sideMuted)
-              Spacer()
-              Text("\(settled.count)").monospacedDigit().foregroundColor(T.muted)
-              Image(systemName: s.showSettled ? "chevron.down" : "chevron.right")
-                .font(.system(size: 10.5, weight: .semibold)).foregroundColor(T.muted)
+            shelfHeader("Settled", count: settled.count, expanded: s.showSettled) {
+              withAnimation(.easeOut(duration: 0.14)) { s.showSettled.toggle() }
             }
-            .font(.system(size: 13.5, weight: .medium))
-            .padding(.horizontal, 10).padding(.vertical, 7)
-            .clickable(8)
-            .onTapGesture { withAnimation(.easeOut(duration: 0.14)) { s.showSettled.toggle() } }
-
+            .padding(.top, 4)
             if s.showSettled {
-              ForEach(settled) { row($0, settled: true, working: false).opacity(0.74) }
+              ForEach(settled) { row($0, settled: true, working: false) }
             }
           }
         }
@@ -995,14 +1031,25 @@ struct Sidebar: View {
     .onChange(of: s.focusSearchTick) { _, _ in searchFocus = true }
   }
 
-  func sectionHeader(_ title: String, count: Int) -> some View {
-    HStack {
-      Text(title).foregroundColor(T.sideMuted)
-      Spacer()
-      Text("\(count)").monospacedDigit().foregroundColor(T.muted)
+  // T3 CollapsibleSectionHeader : h-8, px-2, text-xs font-medium, couleur sidebar-muted ; compteur puis chevron (size-3).
+  func shelfHeader(_ title: String, count: Int, expanded: Bool, toggle: (() -> Void)?) -> some View {
+    HStack(spacing: 8) {
+      Text(title).lineLimit(1)
+      Spacer(minLength: 8)
+      Text("\(count)").fontWeight(.regular).monospacedDigit()
+      Image(systemName: "chevron.down")
+        .font(.system(size: 8.5, weight: .bold))
+        .frame(width: 12, height: 12)
+        .rotationEffect(.degrees(expanded ? 0 : -90))
     }
-    .font(.system(size: 12.5, weight: .medium))
-    .padding(.horizontal, 10).padding(.vertical, 6)
+    .font(.system(size: 12, weight: .medium))
+    .foregroundColor(T.sideMuted)
+    .padding(.horizontal, 8)
+    .frame(height: 32)
+    .contentShape(Rectangle())
+    .padding(.horizontal, 2)
+    .onTapGesture { toggle?() }
+    .pointerStyle(toggle == nil ? nil : .link)
   }
 
   func row(_ t: ThreadInfo, settled: Bool, working: Bool) -> some View {
@@ -1010,6 +1057,7 @@ struct Sidebar: View {
       t: t,
       selected: s.current?.path == t.path,
       isWorking: working,
+      workStart: working ? s.turnStart : nil,
       isSettled: settled,
       isAbli: s.isAbli,
       onToggleSettle: { s.settle(t, !settled) }
@@ -1032,67 +1080,155 @@ struct Sidebar: View {
   }
 }
 
+// Bouton icône de la sidebar (T3 SidebarHeaderIconButton : 28 px, rayon 8, icône 16 px couleur --sidebar-icon-color ;
+// survol : fond row-hover et icône claire ; actif : fond row-selected).
+struct SidebarIconButton: View {
+  let name: String
+  var help = ""
+  var active = false
+  var action: () -> Void = {}
+  @State private var hover = false
+  var body: some View {
+    Button(action: action) {
+      Image(systemName: name)
+        .font(.system(size: 13.5, weight: .medium))
+        .foregroundColor(active || hover ? T.sidebarText : T.sidebarIcon)
+        .frame(width: 28, height: 28)
+        .background(RoundedRectangle(cornerRadius: R.control).fill(active ? T.rowSelected : (hover ? T.rowHover : .clear)))
+    }
+    .buttonStyle(.plain)
+    .onHover { hover = $0 }
+    .pointerStyle(.link)
+    .help(help)
+  }
+}
+
+// T3 formatWorkingDurationLabel : 12s, 3m, 1h 5m.
+func workingDuration(_ secs: Int) -> String {
+  if secs < 60 { return "\(max(0, secs))s" }
+  let m = secs / 60
+  if m < 60 { return "\(m)m" }
+  return "\(m / 60)h \(m % 60)m"
+}
+
+// Carte de fil de T3 (SidebarThreadRow, variante « card », disposition par défaut) :
+//   haut   : pastille projet + nom du projet ······ heure ou statut (Working en bleu, avec sa durée)
+//   milieu : titre (14 px)
+//   bas    : machine ······ modèle
+// Hauteur 78 px (py 8 + 20 + 4+20 + 2+16), coins de 6 px, 2 px entre deux cartes.
+// Un fil qui n'est pas ouvert passe « en retrait » (T3 shouldRecedeThreadListRow) : titre normal à 75 %.
 // Ligne isolée sans @Environment(Store) → 0 re-render inutile !
 struct ThreadRow: View {
   let t: ThreadInfo
   let selected: Bool
   let isWorking: Bool
+  var workStart: Date? = nil
   let isSettled: Bool
   let isAbli: Bool
   let onToggleSettle: () -> Void
   @State private var hover = false
+  @State private var actionHover = false
+
+  private var recede: Bool { !selected }
+
+  private var titleColor: Color {
+    if isSettled && !selected && !hover { return T.sidebarLabel }
+    if recede && !hover { return T.sidebarText.opacity(0.75) }
+    return T.sidebarText
+  }
+
+  private var labelColor: Color { T.sidebarLabel }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 3.5) {
+    VStack(alignment: .leading, spacing: 0) {
       HStack(spacing: 6) {
-        ProjectBadge(path: t.cwd, compact: true)
-        Text(projectName(t.cwd)).font(.system(size: 12.5)).foregroundColor(T.sideMuted).lineLimit(1)
-        Spacer(minLength: 4)
-        if isWorking {
-          ProgressView().controlSize(.mini).scaleEffect(0.75)
-          Text("Working").font(.system(size: 12.5, weight: .medium)).foregroundColor(T.link)
-        } else if hover {
-          Text(isSettled ? "Unsettle" : "Settle")
-            .font(.system(size: 12, weight: .medium))
-            .foregroundColor(T.text)
-            .padding(.horizontal, 7.5).padding(.vertical, 2)
-            .background(Capsule().fill(T.rowSelected))
-            .overlay(Capsule().stroke(T.borderStrong, lineWidth: 0.5))
-            .pointerStyle(.link)
-            .onTapGesture(perform: onToggleSettle)
-        } else {
-          Text(ago(t.date)).font(.system(size: 12.5)).foregroundColor(T.muted).monospacedDigit()
-        }
+        ProjectBadge(path: t.cwd)
+        Text(projectName(t.cwd))
+          .font(.system(size: 12))
+          .foregroundColor(labelColor)
+          .lineLimit(1)
+        Spacer(minLength: 6)
+        statusSlot
       }
+      .frame(height: 20)
 
       Text(t.title)
-        .font(.system(size: 14.5, weight: selected ? .medium : .regular))
-        .foregroundColor(selected ? T.text : T.text.opacity(0.92))
+        .font(.system(size: 14, weight: recede ? .regular : .medium))
+        .foregroundColor(titleColor)
         .lineLimit(1)
+        .truncationMode(.tail)
+        .frame(height: 20, alignment: .leading)
+        .padding(.top, 4)
 
-      HStack(spacing: 5) {
-        Image(systemName: isAbli ? "shippingbox" : "laptopcomputer")
-          .font(.system(size: 11.5)).foregroundColor(T.muted)
-        Text(isAbli ? "qwen-sandbox" : localHostName)
-          .font(.system(size: 12.5)).foregroundColor(T.muted).lineLimit(1)
-        Spacer()
-        QwenMark(size: 12.5).opacity(selected || hover ? 0.95 : 0.45)
+      HStack(spacing: 6) {
+        HStack(spacing: 6) {
+          Image(systemName: isAbli ? "shippingbox" : "laptopcomputer")
+            .font(.system(size: 10.5))
+            .foregroundColor(T.muted)
+            .frame(width: 14, height: 14)
+          Text(isAbli ? "qwen-sandbox" : localHostName)
+            .font(.system(size: 12))
+            .foregroundColor(labelColor)
+            .lineLimit(1)
+        }
+        Spacer(minLength: 6)
+        QwenMark(size: 14)
       }
+      .frame(minHeight: 16)
+      .padding(.top, 2)
     }
-    .padding(.horizontal, 10).padding(.vertical, 9)
-    .background(RoundedRectangle(cornerRadius: 10).fill(selected ? T.rowActive : (hover ? T.rowHover : .clear)))
+    .padding(.horizontal, 10).padding(.vertical, 8)
+    .frame(height: 78, alignment: .top)
+    .background(RoundedRectangle(cornerRadius: R.md).fill(selected ? T.rowActive : (hover ? T.rowHover : .clear)))
+    // T3 : un fil en cours qui n'est pas ouvert est atténué (opacity-70), pleinement visible au survol.
+    .opacity(isWorking && recede && !hover ? 0.7 : 1)
     .contentShape(Rectangle())
     .onHover { hover = $0 }
     .pointerStyle(.link)
+    .padding(.vertical, 2)
+  }
+
+  // Emplacement de droite de la ligne du haut : statut, sinon heure ; au survol, Settle / Unsettle.
+  @ViewBuilder private var statusSlot: some View {
+    if isWorking {
+      TimelineView(.periodic(from: .now, by: 1)) { ctx in
+        let secs = Int(ctx.date.timeIntervalSince(workStart ?? ctx.date))
+        HStack(spacing: 4) {
+          Image(systemName: "circle.dashed").font(.system(size: 12, weight: .medium))
+          Text("Working")
+          Text(workingDuration(secs)).monospacedDigit()
+        }
+        .font(.system(size: 12, weight: .medium))
+        .foregroundColor(T.link)
+      }
+    } else if hover {
+      HStack(spacing: 4) {
+        Image(systemName: isSettled ? "arrow.uturn.backward" : "checkmark").font(.system(size: 10.5, weight: .semibold))
+        Text(isSettled ? "Unsettle" : "Settle")
+      }
+      .font(.system(size: 12))
+      .foregroundColor(actionHover ? T.text : T.muted)
+      .padding(.horizontal, 6)
+      .frame(height: 20)
+      .contentShape(Rectangle())
+      .onHover { actionHover = $0 }
+      .onTapGesture(perform: onToggleSettle)
+    } else {
+      Text(ago(t.date))
+        .font(.system(size: 12))
+        .foregroundColor(labelColor)
+        .monospacedDigit()
+    }
   }
 }
 
 // ---------- Réflexion visible en clair ----------
 struct ThoughtBlock: View, Equatable {
   let st: Step
-  // Choix explicite de l'utilisateur (nil = comportement par défaut : déplié pendant l'écriture, replié après).
+  // Choix explicite de l'utilisateur (nil = comportement par défaut : ouverte pendant l'écriture, repliée après).
   // Un choix fait pendant l'écriture est gardé quand la réflexion se termine.
   @State private var userExpanded: Bool? = nil
+  @State private var hover = false
 
   static func == (lhs: ThoughtBlock, rhs: ThoughtBlock) -> Bool {
     lhs.st == rhs.st
@@ -1100,78 +1236,110 @@ struct ThoughtBlock: View, Equatable {
 
   private var expanded: Bool { userExpanded ?? st.running }
 
-  // Même nettoyage pendant et après l'écriture (pas de saut de mise en page à la fin) :
-  // blancs du début retirés, triples retours à la ligne ramenés à deux ; la fin n'est retirée qu'une fois finie.
-  private var displayText: String {
-    var s = st.detail
-    if let f = s.first, f.isWhitespace { s = String(s.drop(while: { $0.isWhitespace })) }
-    if s.contains("\n\n\n") { s = s.replacingOccurrences(of: "\n\n\n", with: "\n\n") }
-    if !st.running { s = s.trimmingCharacters(in: .whitespacesAndNewlines) }
-    return s
+  // T3 : aperçu sur une ligne = les ~2 000 premiers caractères de la réflexion, retours à la ligne aplatis.
+  private var preview: String {
+    st.detail.prefix(2_048)
+      .split(whereSeparator: \.isNewline)
+      .joined(separator: " ")
+      .trimmingCharacters(in: .whitespaces)
   }
 
-  private func isLong(_ txt: String) -> Bool {
-    if txt.utf8.count > 360 { return true }
-    var nl = 0
-    for b in txt.utf8 where b == 0x0A { nl += 1; if nl > 6 { return true } }
-    return false
-  }
-
+  // T3 (WorkEntryLogRow, réflexion) : ligne de 24 px — icône cerveau, aperçu en foreground/80, chevron à droite ;
+  // dépliée, le texte entier dans une boîte de 384 px max, décalée de 28 px, qui suit l'écriture en direct.
   var body: some View {
-    let txt = displayText
-    HStack(alignment: .top, spacing: 11) {
-      Image(systemName: "brain")
-        .font(.system(size: 13.5))
-        .foregroundColor(st.running ? T.link : T.muted)
-        .frame(width: 19).padding(.top, 3)
-
-      VStack(alignment: .leading, spacing: 5) {
-        if txt.isEmpty {
-          Text("Thinking…").font(.system(size: 14.5)).foregroundColor(T.muted)
-        } else {
-          if expanded {
-            // Réflexion ENTIÈRE, découpée en morceaux (elle peut dépasser 100 000 caractères).
-            // Pendant l'écriture, le texte s'ajoute en bas et le haut déjà écrit ne bouge jamais.
-            if st.running {
-              LongText(text: txt, size: 14.5, color: Color(hex: 0x9C9CA3), lineSpacing: 4)
-                .transaction { $0.animation = nil }
-            } else {
-              LongText(text: txt, size: 14.5, color: Color(hex: 0x9C9CA3), lineSpacing: 4)
-                .textSelection(.enabled)
-            }
-          } else {
-            // Repliée : 6 lignes ; inutile de mettre en page tout le texte pour ça.
-            Text(txt.utf8.count > 1_200 ? String(txt.prefix(1_200)) : txt)
-              .font(.system(size: 14.5))
-              .foregroundColor(Color(hex: 0x9C9CA3))
-              .lineSpacing(4)
-              .textSelection(.enabled)
-              .lineLimit(6)
-              .fixedSize(horizontal: false, vertical: true)
-          }
-
-          if isLong(txt) {
-            HStack(spacing: 4) {
-              Text(expanded ? "Réduire" : "Afficher tout")
-              Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.system(size: 10, weight: .semibold))
-            }
-            .font(.system(size: 13, weight: .medium))
-            .foregroundColor(T.link)
-            .padding(.top, 1)
-            .pointerStyle(.link)
-            .onTapGesture {
-              let next = !expanded
-              withAnimation(.easeOut(duration: 0.14)) { userExpanded = next }
-            }
-          }
+    let pv = preview
+    VStack(alignment: .leading, spacing: 0) {
+      HStack(spacing: 6) {
+        Image(systemName: "brain")
+          .font(.system(size: 13))
+          .foregroundColor(T.muted)
+          .frame(width: 24, height: 24)
+        Text(expanded || pv.isEmpty ? (st.running ? "Thinking" : "Thought") : pv)
+          .font(.system(size: 14))
+          .foregroundColor(T.text.opacity(0.8))
+          .lineLimit(1)
+          .truncationMode(.tail)
+          .frame(maxWidth: .infinity, alignment: .leading)
+        if !st.detail.isEmpty {
+          Image(systemName: "chevron.right")
+            .font(.system(size: 8.5, weight: .bold))
+            .foregroundColor(T.muted.opacity(0.7))
+            .rotationEffect(.degrees(expanded ? 90 : 0))
+            .frame(width: 16, height: 16)
         }
       }
+      .frame(minHeight: 24)
+      .padding(.horizontal, 2).padding(.vertical, 2)
+      .background(RoundedRectangle(cornerRadius: R.md).fill(hover && !st.detail.isEmpty ? T.accentFill : .clear))
+      .contentShape(Rectangle())
+      .onHover { hover = $0 }
+      .pointerStyle(st.detail.isEmpty ? nil : .link)
+      .onTapGesture {
+        guard !st.detail.isEmpty else { return }
+        let next = !expanded
+        withAnimation(.easeOut(duration: 0.2)) { userExpanded = next }
+      }
+
+      if expanded && !st.detail.isEmpty {
+        LiveTextBox(text: st.detail, running: st.running, size: 14, color: T.text, lineSpacing: 6)
+          .padding(.leading, 28).padding(.vertical, 4)
+          .transaction { $0.animation = nil }
+      }
     }
-    .padding(.horizontal, 6).padding(.vertical, 4)
   }
 }
 
-// ---------- Étape outil compacte dépliable ----------
+// Boîte de texte long de T3 (WorkLogDetails « text » : max-h-96, défilement propre, suit le bas pendant l'écriture
+// tant que l'on y est). Liste paresseuse à l'intérieur : seuls les morceaux visibles sont mis en page,
+// même pour une réflexion de plusieurs centaines de milliers de caractères.
+struct LiveTextBox: View {
+  let text: String
+  var running = false
+  var size: CGFloat = 14
+  var color: Color = T.text
+  var lineSpacing: CGFloat = 6
+  var design: Font.Design = .default
+  var maxHeight: CGFloat = 384
+  @State private var contentH: CGFloat = 0
+  @State private var atBottom = true
+
+  var body: some View {
+    let parts = TextChunkCache.shared.chunks(text)
+    ScrollViewReader { proxy in
+      ScrollView {
+        LazyVStack(alignment: .leading, spacing: lineSpacing) {
+          ForEach(parts.indices, id: \.self) { i in
+            Text(parts[i])
+              .font(.system(size: size, design: design))
+              .foregroundColor(color)
+              .lineSpacing(lineSpacing)
+              .textSelection(.enabled)
+              .fixedSize(horizontal: false, vertical: true)
+              .frame(maxWidth: .infinity, alignment: .leading)
+          }
+          Color.clear.frame(height: 1).id("live-end")
+        }
+        .padding(.horizontal, 2)
+      }
+      .scrollIndicators(.never)
+      .frame(height: min(max(contentH, size * 1.7), maxHeight))
+      .onScrollGeometryChange(for: CGSize.self) { g in
+        CGSize(width: g.contentSize.height, height: g.contentOffset.y + g.containerSize.height)
+      } action: { _, v in
+        if abs(contentH - v.width) > 0.5 { contentH = v.width }
+        atBottom = v.height >= v.width - 6
+      }
+      .onAppear { if running { proxy.scrollTo("live-end", anchor: .bottom) } }
+      .onChange(of: text.utf8.count) { _, _ in
+        if running && atBottom { proxy.scrollTo("live-end", anchor: .bottom) }
+      }
+    }
+  }
+}
+
+// ---------- Étape outil (T3 WorkEntryLogRow / WorkLogRow) ----------
+// Ligne de 24 px : icône 16 px dans une colonne de 24 px, libellé 14 px en secondary-label (une ligne),
+// heure au survol, chevron à droite ; dépliée : sortie en monospace 11 px, décalée de 28 px, 256 px max.
 struct StepRow: View, Equatable {
   let st: Step
   @State private var open = false
@@ -1196,111 +1364,78 @@ struct StepRow: View, Equatable {
 
   var expandable: Bool { !st.detail.isEmpty }
 
+  var label: String {
+    let verb = st.running && st.kind == "bash" ? "Running" : st.verb
+    return verb.isEmpty ? st.title : verb + " " + st.title
+  }
+
   var body: some View {
     if st.kind == "thought" {
       ThoughtBlock(st: st).equatable()
     } else if st.kind == "note" {
-      MarkdownView(text: st.title, fontSize: 14.5, textColor: Color(hex: 0xA8A8B0)).equatable()
-        .padding(.horizontal, 8).padding(.vertical, 4)
+      // Texte intermédiaire de Qwen entre deux outils : comme une réponse (T3 : message assistant, px-1 py-0.5).
+      MarkdownView(text: st.title, fontSize: 14, textColor: T.textSecondary).equatable()
+        .padding(.horizontal, 4).padding(.vertical, 2)
     } else {
-      VStack(alignment: .leading, spacing: 6) {
-        HStack(spacing: 10) {
+      VStack(alignment: .leading, spacing: 0) {
+        HStack(spacing: 6) {
           Image(systemName: icon)
-            .font(.system(size: 13.5))
-            .foregroundColor(st.isError ? T.error : (st.kind == "server" ? T.accent : (st.running ? T.link : T.muted)))
-            .frame(width: 19)
+            .font(.system(size: 13))
+            .foregroundColor(st.isError ? T.error : (st.kind == "server" ? T.accent : T.muted))
+            .frame(width: 24, height: 24)
 
-          HStack(spacing: 6) {
-            if !st.verb.isEmpty {
-              Text(st.running && st.kind == "bash" ? "Running" : st.verb)
-                .font(.system(size: 14.5, weight: .medium))
-                .foregroundColor(st.isError ? T.error : T.muted)
-            }
-            Text(st.title)
-              .font(.system(size: 14.5, design: (st.kind == "bash" || st.kind == "edit" || st.kind == "read") ? .monospaced : .default))
-              .foregroundColor(st.isError ? T.error : (st.running || hover ? T.text : T.textSecondary))
-              .lineLimit(1)
-              .truncationMode(.middle)
+          Text(label)
+            .font(.system(size: 14, weight: st.isError ? .medium : .regular))
+            .foregroundColor(st.isError ? T.error : (st.running ? T.textSecondary : T.muted))
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+          if st.running && st.kind != "server" {
+            ProgressView().controlSize(.mini).scaleEffect(0.6).frame(width: 16, height: 16)
           }
 
-          if st.running { ProgressView().controlSize(.mini).scaleEffect(0.75) }
-          Spacer(minLength: 8)
-
-          if expandable {
+          if hover || open {
             Text(st.time, style: .time)
-              .font(.system(size: 12.5)).foregroundColor(T.muted).monospacedDigit()
-              .opacity(open || hover ? 1 : 0)
-            Image(systemName: open ? "chevron.down" : "chevron.right")
-              .font(.system(size: 10.5, weight: .semibold)).foregroundColor(T.muted)
+              .font(.system(size: 12)).foregroundColor(T.muted).monospacedDigit()
           }
-        }
-        .padding(.vertical, 5.5).padding(.horizontal, 6)
-        .background(RoundedRectangle(cornerRadius: 7).fill(expandable && hover ? T.rowHover : .clear))
-        .contentShape(Rectangle())
-        .onHover { hover = $0 }
-        .pointerStyle(expandable ? .link : nil)
-        .onTapGesture { if expandable { withAnimation(.easeOut(duration: 0.14)) { open.toggle() } } }
-
-        if open {
-          VStack(alignment: .trailing, spacing: 4) {
-            HStack {
-              Text(st.isError ? "Erreur" : "Sortie").font(.system(size: 12, weight: .medium)).foregroundColor(st.isError ? T.error : T.muted)
-              Spacer()
-              HStack(spacing: 4) {
-                Image(systemName: copied ? "checkmark" : "doc.on.doc").font(.system(size: 11.5))
-                Text(copied ? "Copié" : "Copier").font(.system(size: 12))
-              }
+          if open {
+            Image(systemName: copied ? "checkmark" : "doc.on.doc")
+              .font(.system(size: 10.5))
               .foregroundColor(copied ? T.success : T.muted)
-              .padding(.horizontal, 6).padding(.vertical, 2)
-              .clickable(5)
+              .frame(width: 16, height: 16)
+              .contentShape(Rectangle())
+              .help("Copier la sortie")
               .onTapGesture {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(st.detail, forType: .string)
                 copied = true
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
               }
-            }
-            .padding(.horizontal, 10).padding(.top, 7)
-
-            ScrollView {
-              LongText(text: st.detail, size: 13, color: st.isError ? T.error.opacity(0.9) : T.textSecondary, lineSpacing: 0, design: .monospaced)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 10).padding(.bottom, 9)
-            }
-            .scrollIndicators(.never)
-            .frame(maxHeight: 240)
           }
-          .background(RoundedRectangle(cornerRadius: 8).fill(T.codeBg))
-          .overlay(RoundedRectangle(cornerRadius: 8).stroke(st.isError ? T.error.opacity(0.35) : T.border, lineWidth: 1))
-          .padding(.leading, 29)
+          if expandable {
+            Image(systemName: "chevron.right")
+              .font(.system(size: 8.5, weight: .bold))
+              .foregroundColor(T.muted.opacity(0.7))
+              .rotationEffect(.degrees(open ? 90 : 0))
+              .frame(width: 16, height: 16)
+          }
         }
-      }
-    }
-  }
-}
+        .frame(minHeight: 24)
+        .padding(.horizontal, 2).padding(.vertical, 2)
+        .background(RoundedRectangle(cornerRadius: R.md).fill(expandable && hover ? T.accentFill : .clear))
+        .contentShape(Rectangle())
+        .onHover { hover = $0 }
+        .pointerStyle(expandable ? .link : nil)
+        .onTapGesture { if expandable { withAnimation(.easeOut(duration: 0.2)) { open.toggle() } } }
 
-// Sous-vue légère montée UNIQUEMENT pendant qu'un tour travaille.
-struct LiveTurnHeader: View {
-  @Environment(QwenMonitor.self) var mon
-  let start: Date
-  let open: Bool
-
-  var body: some View {
-    TimelineView(.periodic(from: .now, by: 1)) { ctx in
-      let s = max(0, Int(ctx.date.timeIntervalSince(start)))
-      HStack(spacing: 7) {
-        ProgressView().controlSize(.mini).scaleEffect(0.75)
-        Text("Working for \(fmtSecs(s))").font(.system(size: 14.5)).foregroundColor(T.muted).monospacedDigit()
-        if mon.decoding && mon.live > 0 {
-          Text(String(format: "· ⚡ %.0f tok/s", mon.live))
-            .font(.system(size: 13.5, weight: .medium).monospacedDigit())
-            .foregroundColor(speedColor(mon.live))
+        if open {
+          LiveTextBox(
+            text: st.detail, running: st.running, size: 11,
+            color: st.isError ? T.errorText : T.muted, lineSpacing: 4.5, design: .monospaced, maxHeight: 256
+          )
+          .padding(.leading, 28).padding(.vertical, 4)
         }
-        if mon.prefilling {
-          Text("· lecture du contexte…").font(.system(size: 13.5)).foregroundColor(T.link)
-        }
-        Image(systemName: open ? "chevron.down" : "chevron.right").font(.system(size: 10.5, weight: .semibold)).foregroundColor(T.muted)
       }
     }
   }
@@ -1308,11 +1443,81 @@ struct LiveTurnHeader: View {
 
 func fmtSecs(_ s: Int) -> String { s < 60 ? "\(s)s" : "\(s / 60)m \(s % 60)s" }
 
+// T3 WorkingTimelineRow : « Working for 1m 20s » en 14 px gris, ligne de 24 px, trait fin dessous (border/60).
+// Q3 y ajoute la vitesse de Qwen et la lecture du contexte.
+struct WorkingRow: View {
+  @Environment(QwenMonitor.self) var mon
+  let start: Date
+
+  var body: some View {
+    TimelineView(.periodic(from: .now, by: 1)) { ctx in
+      let s = max(0, Int(ctx.date.timeIntervalSince(start)))
+      HStack(alignment: .firstTextBaseline, spacing: 8) {
+        Text("Working for \(fmtSecs(s))")
+        if mon.decoding && mon.live > 0 {
+          Text(String(format: "%.0f tok/s", mon.live))
+            .fontWeight(.medium)
+            .foregroundColor(speedColor(mon.live))
+        }
+        if mon.prefilling {
+          Text("lecture du contexte…").foregroundColor(T.link)
+        }
+        Spacer(minLength: 0)
+      }
+      .font(.system(size: 14))
+      .foregroundColor(T.muted)
+      .monospacedDigit()
+      .frame(height: 24)
+      .padding(.horizontal, 4)
+      .padding(.top, 4).padding(.bottom, 8)
+      .overlay(alignment: .bottom) { Rectangle().fill(T.border.opacity(0.6)).frame(height: 1) }
+    }
+  }
+}
+
+// T3 TurnFoldTimelineRow : « Worked for 3m 20s » + chevron, heure au survol à droite, trait fin dessous.
+struct TurnFoldRow: View {
+  let label: String
+  let expanded: Bool
+  let time: Date?
+  let toggle: () -> Void
+  @State private var hover = false
+
+  var body: some View {
+    HStack(spacing: 4) {
+      HStack(spacing: 4) {
+        Text(label).monospacedDigit()
+        Image(systemName: expanded ? "chevron.down" : "chevron.right")
+          .font(.system(size: 9.5, weight: .semibold))
+          .frame(width: 14, height: 14)
+      }
+      .font(.system(size: 14))
+      .foregroundColor(hover ? T.text : T.muted)
+      .padding(.horizontal, 4)
+      .frame(height: 24)
+      .contentShape(Rectangle())
+      .onTapGesture(perform: toggle)
+      .pointerStyle(.link)
+      Spacer(minLength: 0)
+      if hover, let time {
+        Text(time, style: .time).font(.system(size: 12)).foregroundColor(T.muted).monospacedDigit()
+      }
+    }
+    .padding(.top, 4).padding(.bottom, 8).padding(.trailing, 2)
+    .overlay(alignment: .bottom) { Rectangle().fill(T.border.opacity(0.6)).frame(height: 1) }
+    .onHover { hover = $0 }
+  }
+}
+
+// Un tour de Qwen, dans l'ordre de T3 :
+//   fini    : « Worked for … » (repliable, replié par défaut) → étapes si déplié → réponse → copier / heure au survol ;
+//   en cours: étapes → réponse qui s'écrit → « Working for … » en bas.
 struct TurnView: View, Equatable {
   let t: Turn
   var isLast = false
   @State private var collapsed: Bool? = nil
   @State private var copied = false
+  @State private var hover = false
 
   static func == (lhs: TurnView, rhs: TurnView) -> Bool {
     lhs.t == rhs.t && lhs.isLast == rhs.isLast
@@ -1322,61 +1527,52 @@ struct TurnView: View, Equatable {
   var secs: Int { max(0, Int((t.end ?? Date()).timeIntervalSince(t.start))) }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 10) {
-      if t.working || !t.steps.isEmpty {
-        HStack(spacing: 7) {
-          if t.working {
-            LiveTurnHeader(start: t.start, open: open)
-          } else {
-            Text("Worked for \(fmtSecs(secs))").font(.system(size: 14.5)).foregroundColor(T.muted).monospacedDigit()
-            Image(systemName: open ? "chevron.down" : "chevron.right").font(.system(size: 10.5, weight: .semibold)).foregroundColor(T.muted)
-          }
+    VStack(alignment: .leading, spacing: 0) {
+      if !t.working && !t.steps.isEmpty {
+        TurnFoldRow(label: "Worked for \(fmtSecs(secs))", expanded: open, time: t.end) {
+          withAnimation(.easeOut(duration: 0.2)) { collapsed = open }
         }
-        .padding(.vertical, 4).padding(.horizontal, 6)
-        .clickable(6)
-        .onTapGesture { withAnimation(.easeOut(duration: 0.14)) { collapsed = open } }
+        .padding(.bottom, 6)
+      }
 
-        Rectangle().fill(T.border).frame(height: 1)
+      if (t.working || open) && !t.steps.isEmpty {
+        // T3 WorkLogBlock : lignes sans espace entre elles, 8 px après le groupe.
+        // Pile simple (pas paresseuse) : une liste paresseuse dans la liste du fil laissait des trous
+        // vides pendant le défilement automatique (« juste une barre verticale »).
+        VStack(alignment: .leading, spacing: 0) {
+          ForEach(t.steps) { StepRow(st: $0).equatable() }
+        }
+        .padding(.bottom, 8)
+      }
 
-        if open {
-          HStack(alignment: .top, spacing: 10) {
-            RoundedRectangle(cornerRadius: 1).fill(T.borderStrong.opacity(0.75)).frame(width: 2)
-              .padding(.leading, 12).padding(.vertical, 2)
-            // Pile simple (pas paresseuse) : une liste paresseuse dans la liste du fil laissait des trous
-            // vides pendant le défilement automatique (« juste une barre verticale »).
-            VStack(alignment: .leading, spacing: 4) {
-              ForEach(t.steps) { StepRow(st: $0).equatable() }
-            }
-          }
-          .padding(.bottom, 4)
+      if t.working && t.steps.isEmpty && t.answer.isEmpty {
+        HStack(spacing: 6) {
+          Image(systemName: "brain").font(.system(size: 13)).foregroundColor(T.muted).frame(width: 24, height: 24)
+          Text("Thinking").font(.system(size: 14)).foregroundColor(T.text.opacity(0.8))
         }
-        if t.working && t.steps.isEmpty {
-          HStack(spacing: 11) {
-            Image(systemName: "brain").font(.system(size: 13.5)).foregroundColor(T.link).frame(width: 19)
-            Text("Thinking…").font(.system(size: 14.5)).foregroundColor(T.muted)
-          }
-          .padding(.leading, 6).padding(.vertical, 4)
-        }
+        .padding(.horizontal, 2).padding(.vertical, 2)
+        .padding(.bottom, 8)
       }
 
       if !t.answer.isEmpty {
-        MarkdownView(text: t.answer, fontSize: 15.5, textColor: MDCache.bodyTextColor, streaming: t.working)
+        // T3 : message assistant en text-sm, leading-relaxed, foreground à 90 % ; px-1 py-0.5, 8 px après.
+        MarkdownView(text: t.answer, fontSize: 14, textColor: MDCache.bodyTextColor, streaming: t.working)
           .equatable()
-          .padding(.horizontal, 6)
-          .padding(.top, t.steps.isEmpty ? 0 : 8)
+          .padding(.horizontal, 4).padding(.vertical, 2)
+          .padding(.bottom, 8)
 
         if !t.working {
-          HStack(spacing: 10) {
+          HStack(spacing: 8) {
             HStack(spacing: 4) {
               Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                .font(.system(size: 12.5))
+                .font(.system(size: 11))
                 .foregroundColor(copied ? T.success : T.muted)
               if copied {
-                Text("Copié").font(.system(size: 12.5, weight: .medium)).foregroundColor(T.success)
+                Text("Copié").font(.system(size: 12, weight: .medium)).foregroundColor(T.success)
               }
             }
-            .padding(.horizontal, 6).padding(.vertical, 4)
-            .clickable(6)
+            .frame(height: 24).padding(.horizontal, 6)
+            .clickable(R.md)
             .help("Copier la réponse")
             .onTapGesture {
               NSPasteboard.general.clearContents()
@@ -1386,12 +1582,19 @@ struct TurnView: View, Equatable {
             }
 
             Text(t.end ?? Date(), style: .time)
-              .font(.system(size: 12.5)).foregroundColor(T.muted).monospacedDigit()
+              .font(.system(size: 12)).foregroundColor(T.muted).monospacedDigit()
           }
           .padding(.horizontal, 2)
+          .opacity(hover || copied || isLast ? 1 : 0)
         }
       }
+
+      if t.working {
+        WorkingRow(start: t.start)
+          .padding(.bottom, 6)
+      }
     }
+    .onHover { hover = $0 }
   }
 }
 
@@ -1699,6 +1902,24 @@ final class Q3InputTextView: NSTextView {
 }
 
 struct ComposerTextView: NSViewRepresentable {
+  // T3 : text-sm (14 px), leading-relaxed (1,625 → 22,75 px), texte --foreground.
+  // CSS centre le texte dans sa ligne : on décale la ligne de base d'une demi-interligne.
+  static let lineHeight: CGFloat = 22.75
+  static let font = NSFont.systemFont(ofSize: 14)
+  static let color = NSColor(srgbRed: 0xF5 / 255.0, green: 0xF5 / 255.0, blue: 0xF5 / 255.0, alpha: 1)
+  static let paragraph: NSParagraphStyle = {
+    let p = NSMutableParagraphStyle()
+    p.minimumLineHeight = lineHeight
+    p.maximumLineHeight = lineHeight
+    return p
+  }()
+  static let attributes: [NSAttributedString.Key: Any] = [
+    .font: font,
+    .foregroundColor: color,
+    .paragraphStyle: paragraph,
+    .baselineOffset: (lineHeight - (font.ascender - font.descender + font.leading)) / 2,
+  ]
+
   @Binding var text: String
   @Binding var height: CGFloat
   @Binding var focused: Bool
@@ -1724,14 +1945,16 @@ struct ComposerTextView: NSViewRepresentable {
     tv.isRichText = false
     tv.importsGraphics = false
     tv.drawsBackground = false
-    tv.font = NSFont.systemFont(ofSize: 15.5)
-    tv.textColor = NSColor(red: 0.96, green: 0.96, blue: 0.96, alpha: 1)
+    tv.font = ComposerTextView.font
+    tv.textColor = ComposerTextView.color
     tv.insertionPointColor = NSColor.white
+    tv.defaultParagraphStyle = ComposerTextView.paragraph
+    tv.typingAttributes = ComposerTextView.attributes
     tv.isAutomaticQuoteSubstitutionEnabled = false
     tv.isAutomaticDashSubstitutionEnabled = false
     tv.isAutomaticTextReplacementEnabled = false
-    tv.textContainerInset = NSSize(width: 0, height: 4)
-    tv.textContainer?.lineFragmentPadding = 2
+    tv.textContainerInset = NSSize(width: 0, height: 0)
+    tv.textContainer?.lineFragmentPadding = 0
     tv.textContainer?.widthTracksTextView = true
     tv.isHorizontallyResizable = false
     tv.isVerticallyResizable = true
@@ -1755,6 +1978,10 @@ struct ComposerTextView: NSViewRepresentable {
     context.coordinator.bindCallbacks(tv)
     if tv.string != text {
       tv.string = text
+      if let ts = tv.textStorage, ts.length > 0 {
+        ts.setAttributes(ComposerTextView.attributes, range: NSRange(location: 0, length: ts.length))
+      }
+      tv.typingAttributes = ComposerTextView.attributes
       context.coordinator.recalcHeight(tv)
     }
     if context.coordinator.lastFocusTrigger != focusTrigger {
@@ -1794,8 +2021,9 @@ struct ComposerTextView: NSViewRepresentable {
     func recalcHeight(_ tv: NSTextView) {
       guard let lm = tv.layoutManager, let tc = tv.textContainer else { return }
       lm.ensureLayout(for: tc)
+      // T3 : au moins 2 lignes (≈ 46 px), au plus max-h-52 (208 px − 8 px de marge interne).
       let used = lm.usedRect(for: tc).height + tv.textContainerInset.height * 2
-      let target = min(200, max(36, ceil(used)))
+      let target = min(200, max(ceil(ComposerTextView.lineHeight * 2), ceil(used)))
       if abs(parent.height - target) > 0.5 {
         DispatchQueue.main.async { self.parent.height = target }
       }
@@ -1808,7 +2036,9 @@ struct Composer: View {
   @Environment(Store.self) var s
   var onFrameChange: (CGRect) -> Void = { _ in }
   @State private var text = ""
-  @State private var editorHeight: CGFloat = 36
+  @State private var editorHeight: CGFloat = 46
+  @State private var chipHover = false
+  @State private var sendHover = false
   @State private var isFocused = false
   @State private var focusTrigger = 0
   @State private var attachments: [Attachment] = []
@@ -1850,35 +2080,37 @@ struct Composer: View {
             .onTapGesture { s.stop() }
         }
         .padding(.leading, 12).padding(.trailing, 6).padding(.vertical, 5)
-        .background(RoundedRectangle(cornerRadius: 12).fill(T.surface))
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(T.border, lineWidth: 1))
+        .background(RoundedRectangle(cornerRadius: R.xl).fill(T.surfaceRaised))
+        .overlay(RoundedRectangle(cornerRadius: R.xl).strokeBorder(T.composerOutline, lineWidth: 1))
         .transition(.opacity)
       }
 
+      // T3 ComposerCommandMenu : menu en verre, lignes de 28 px (rayon 4, px 8), surbrillance --accent.
       if !slashList.isEmpty {
         Panel {
           ScrollView {
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 0) {
               ForEach(Array(slashList.enumerated()), id: \.element.id) { i, cmd in
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
                   Text(cmd.name)
-                    .font(.system(size: 14, weight: .semibold, design: .monospaced))
+                    .font(.system(size: 14, weight: .medium))
                     .foregroundColor(T.text)
                   Text(cmd.description)
-                    .font(.system(size: 13.5))
+                    .font(.system(size: 14))
                     .foregroundColor(T.muted)
                     .lineLimit(1)
                   Spacer()
                 }
-                .padding(.horizontal, 10).padding(.vertical, 7.5)
-                .background(RoundedRectangle(cornerRadius: 7).fill(i == slashSel ? T.rowSelected : .clear))
+                .padding(.horizontal, 8)
+                .frame(minHeight: 28)
+                .background(RoundedRectangle(cornerRadius: R.sm).fill(i == slashSel ? T.accentFill : .clear))
                 .contentShape(Rectangle())
                 .pointerStyle(.link)
                 .onHover { if $0 { slashSel = i } }
                 .onTapGesture { applySlash(cmd) }
               }
             }
-            .padding(6)
+            .padding(4)
           }
           .hideScrollbars()
           .frame(maxHeight: 220)
@@ -1896,16 +2128,15 @@ struct Composer: View {
                     Image(nsImage: img)
                       .resizable().aspectRatio(contentMode: .fill)
                       .frame(width: 56, height: 56)
-                      .clipShape(RoundedRectangle(cornerRadius: 9))
-                      .overlay(RoundedRectangle(cornerRadius: 9).stroke(T.borderStrong, lineWidth: 1))
+                      .clipShape(RoundedRectangle(cornerRadius: R.lg))
+                      .overlay(RoundedRectangle(cornerRadius: R.lg).strokeBorder(T.border, lineWidth: 1))
                   } else {
                     HStack(spacing: 6) {
-                      Image(systemName: "doc.text").font(.system(size: 13)).foregroundColor(T.sideMuted)
-                      Text(a.name).font(.system(size: 13)).foregroundColor(T.text).lineLimit(1)
+                      Image(systemName: "doc.text").font(.system(size: 12.5)).foregroundColor(T.muted)
+                      Text(a.name).font(.system(size: 14)).foregroundColor(T.text).lineLimit(1)
                     }
-                    .padding(.horizontal, 10).padding(.vertical, 8)
-                    .background(RoundedRectangle(cornerRadius: 9).fill(T.surfaceRaised))
-                    .overlay(RoundedRectangle(cornerRadius: 9).stroke(T.borderStrong, lineWidth: 1))
+                    .padding(.horizontal, 10).padding(.vertical, 7)
+                    .background(RoundedRectangle(cornerRadius: R.lg).fill(T.message))
                   }
                   Image(systemName: "xmark.circle.fill")
                     .font(.system(size: 15))
@@ -1923,11 +2154,12 @@ struct Composer: View {
         }
 
         ZStack(alignment: .topLeading) {
+          // T3 : invite en --placeholder (muted-foreground), même police et même interligne que le texte.
           if text.isEmpty {
             Text("Ask anything. / commands")
-              .font(.system(size: 15.5))
+              .font(.system(size: 14))
               .foregroundColor(T.muted)
-              .padding(.leading, 3).padding(.top, 4)
+              .frame(height: ComposerTextView.lineHeight)
               .allowsHitTesting(false)
           }
           ComposerTextView(
@@ -1968,28 +2200,34 @@ struct Composer: View {
           )
           .frame(height: editorHeight)
         }
-        .padding(.horizontal, 16).padding(.top, attachments.isEmpty ? 13 : 8).padding(.bottom, 6)
+        // T3 : zone de texte à 16 px des bords (8 px en bas).
+        .padding(.horizontal, 16).padding(.top, attachments.isEmpty ? 16 : 8).padding(.bottom, 8)
         .contentShape(Rectangle())
         .onTapGesture { focusTrigger += 1 }
 
+        // T3 : barre du bas px-2 pb-2 ; pièce jointe à gauche, contrôles à droite (écart 2 px), puis Envoyer (écart 8 px).
         HStack(spacing: 8) {
-          IconButton(name: "paperclip", help: "Joindre une image ou un fichier (ou coller ⌘V)", size: 15.5) {
+          IconButton(name: "paperclip", help: "Joindre une image ou un fichier (ou coller ⌘V)") {
             pickFiles()
           }
 
-          Spacer()
+          Spacer(minLength: 0)
 
+          // Sélecteur de modèle (T3 : Button ghost « sm », 28 px, px 10, texte 14 medium, icône 16).
           HStack(spacing: 6) {
-            QwenMark(size: 15.5)
-            Text(chip).font(.system(size: 14.5, weight: .medium)).foregroundColor(T.text)
+            QwenMark(size: 16)
+            Text(chip).font(.system(size: 14, weight: .medium)).foregroundColor(T.text).lineLimit(1)
             if s.vision {
-              Image(systemName: "eye.fill").font(.system(size: 11.5)).foregroundColor(T.link)
+              Image(systemName: "eye.fill").font(.system(size: 11)).foregroundColor(T.link)
             }
-            Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold)).foregroundColor(T.muted)
+            Image(systemName: "chevron.down").font(.system(size: 9.5, weight: .semibold)).foregroundColor(T.muted)
           }
-          .padding(.horizontal, 10).padding(.vertical, 6)
-          .background(RoundedRectangle(cornerRadius: 9).fill(s.showPicker ? T.rowSelected : .clear))
-          .clickable(9, fill: !s.showPicker)
+          .padding(.horizontal, 9)
+          .frame(height: 28)
+          .background(RoundedRectangle(cornerRadius: R.control).fill(s.showPicker || chipHover ? T.accentFill : .clear))
+          .contentShape(Rectangle())
+          .onHover { chipHover = $0 }
+          .pointerStyle(.link)
           .help(s.configLabel)
           .onTapGesture {
             s.showProjectMenu = false
@@ -1999,26 +2237,59 @@ struct Composer: View {
 
           // Bouton Arrêter seulement sur le fil où Qwen travaille ; ailleurs le bandeau au-dessus s'en charge.
           let showStop = s.working && s.liveShown
-          Button(action: { showStop ? s.stop() : submit() }) {
-            Image(systemName: showStop ? "stop.fill" : "arrow.up")
-              .font(.system(size: showStop ? 12 : 14, weight: .bold))
-              .foregroundColor(showStop ? .white : (canSend ? Color.black : T.muted))
-              .frame(width: 33, height: 33)
-              .background(Circle().fill(showStop ? T.error : (canSend ? T.text : T.input)))
+          if showStop {
+            // T3 : cercle de 32 px, --destructive à 90 % (100 % au survol), petit carré blanc arrondi.
+            Button(action: { s.stop() }) {
+              RoundedRectangle(cornerRadius: 1.5)
+                .fill(Color.white)
+                .frame(width: 8, height: 8)
+                .frame(width: 32, height: 32)
+                .background(Circle().fill(T.error.opacity(sendHover ? 1 : 0.9)))
+            }
+            .buttonStyle(PressScaleStyle())
+            .onHover { sendHover = $0 }
+            .pointerStyle(.link)
+            .help("Arrêter")
+          } else {
+            // T3 : cercle de 32 px --message-action (primary), flèche fine ; survol : un peu plus grand et plus sombre ;
+            // désactivé : blanc à 12 % et flèche grise.
+            Button(action: { submit() }) {
+              SendArrow()
+                .stroke(canSend ? Color.white : T.muted, style: StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round))
+                .frame(width: 14, height: 14)
+                .frame(width: 32, height: 32)
+                .background(Circle().fill(canSend ? (sendHover ? T.accentHover : T.accent) : T.text.opacity(0.12)))
+                .scaleEffect(canSend && sendHover ? 1.05 : 1)
+                .animation(.easeOut(duration: 0.15), value: sendHover)
+            }
+            .buttonStyle(PressScaleStyle())
+            .disabled(!canSend)
+            .onHover { sendHover = $0 }
+            .pointerStyle(canSend ? .link : nil)
+            .help("Envoyer (Entrée)")
           }
-          .buttonStyle(.plain)
-          .disabled(!showStop && !canSend)
-          .pointerStyle(showStop || canSend ? .link : nil)
-          .help(showStop ? "Arrêter" : "Envoyer (Entrée)")
         }
-        .padding(.horizontal, 12).padding(.bottom, 10).padding(.top, 4)
+        .padding(.horizontal, 8).padding(.bottom, 8)
       }
-      .background(RoundedRectangle(cornerRadius: 20).fill(T.surface))
-      .overlay(
-        RoundedRectangle(cornerRadius: 20)
-          .stroke(isTargeted ? T.accent : (isFocused ? T.borderStrong : T.border), lineWidth: isTargeted ? 1.5 : 1)
+      // T3 ComposerSurface : verre (--surface-raised à 80 % + flou), rayon 16, contour blanc 5 %,
+      // reflet de 1 px en haut (blanc 3 %), pas d'ombre en sombre.
+      .background(
+        RoundedRectangle(cornerRadius: R.xxl).fill(T.surfaceRaised.opacity(0.8))
+          .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: R.xxl))
       )
-      .shadow(color: .black.opacity(0.32), radius: 12, y: 4)
+      .overlay(
+        RoundedRectangle(cornerRadius: R.xxl)
+          .strokeBorder(
+            LinearGradient(colors: [T.composerHighlight, .clear], startPoint: .top, endPoint: UnitPoint(x: 0.5, y: 0.06)),
+            lineWidth: 2
+          )
+          .allowsHitTesting(false)
+      )
+      .overlay(
+        RoundedRectangle(cornerRadius: R.xxl)
+          .strokeBorder(isTargeted ? T.accent.opacity(0.7) : T.composerOutline, lineWidth: 1)
+          .allowsHitTesting(false)
+      )
       .background(GeometryReader { g in
         Color.clear
           .onAppear { onFrameChange(g.frame(in: .named("root"))) }
@@ -2050,7 +2321,7 @@ struct Composer: View {
     // Si le message ne part pas (Qwen occupé sur un autre fil…), on garde le texte.
     guard s.send(text, attachments: attachments) else { return }
     text = ""
-    editorHeight = 36
+    editorHeight = 46
     attachments = []
   }
 
@@ -2112,7 +2383,7 @@ struct Bar: View {
   var body: some View {
     GeometryReader { g in
       ZStack(alignment: .leading) {
-        Capsule().fill(Color(hex: 0x242428))
+        Capsule().fill(Color.white.opacity(0.08))
         Capsule().fill(color).frame(width: max(4, g.size.width * min(1, max(0, v))))
         if let m = mark, m > 0 {
           Rectangle().fill(T.text.opacity(0.75)).frame(width: 1.5, height: 10).offset(x: g.size.width * min(1, m))
@@ -2185,8 +2456,8 @@ struct InfoCard: View {
       .padding(.horizontal, 16).padding(.vertical, 14)
     }
     .frame(maxWidth: fullWidth ? .infinity : 318)
-    .background(RoundedRectangle(cornerRadius: 16).fill(T.surface))
-    .overlay(RoundedRectangle(cornerRadius: 16).stroke(T.border, lineWidth: 1))
+    .background(RoundedRectangle(cornerRadius: R.xl).fill(T.surface))
+    .overlay(RoundedRectangle(cornerRadius: R.xl).strokeBorder(T.border, lineWidth: 1))
     .shadow(color: .black.opacity(fullWidth ? 0.15 : 0.32), radius: fullWidth ? 6 : 14, y: fullWidth ? 2 : 4)
   }
 
@@ -2259,46 +2530,69 @@ struct ChatHeader: View {
   @Binding var showInfo: Bool
   @Binding var showBrowser: Bool
 
+  @State private var projectHover = false
+  @State private var titleHover = false
+
+  // T3 ChatHeader + WorkspaceBreadcrumb : 52 px, marges de 20 px, fil d'Ariane en 14 px medium espacé de 12 px :
+  // projet (pastille 14 px + nom, gris, blanc au survol) / titre (blanc ; un chevron apparaît au survol).
   var body: some View {
-    HStack(spacing: 8) {
-      if !showSidebar { Spacer().frame(width: 70) }
+    HStack(spacing: 12) {
+      if !showSidebar { Spacer().frame(width: 64) }
       IconButton(name: "sidebar.left", help: "Barre latérale (⌘B)", active: !showSidebar) {
         withAnimation(.easeOut(duration: 0.16)) { showSidebar.toggle() }
       }
-      HStack(spacing: 7) {
-        ProjectBadge(path: s.isAbli ? "" : s.cwd, compact: true)
-        Text(s.isAbli ? "Sandbox" : projectName(s.cwd))
-          .font(.system(size: 14.5, weight: .medium)).foregroundColor(T.sideMuted)
-      }
-      .padding(.horizontal, 6).padding(.vertical, 4)
-      .clickable(6)
-      .onTapGesture { if !s.isAbli { s.openNewThreadModal() } }
-      .help("Changer de projet (⌘N)")
+      HStack(spacing: 12) {
+        HStack(spacing: 6) {
+          ProjectBadge(path: s.isAbli ? "" : s.cwd, size: 14)
+          Text(s.isAbli ? "Sandbox" : projectName(s.cwd)).lineLimit(1)
+        }
+        .foregroundColor(projectHover ? T.text : T.muted)
+        .contentShape(Rectangle())
+        .onHover { projectHover = $0 }
+        .pointerStyle(.link)
+        .onTapGesture { if !s.isAbli { s.openNewThreadModal() } }
+        .help("Nouveau fil dans ce projet (⌘N)")
+        .layoutPriority(0)
 
-      Text("/").font(.system(size: 14.5)).foregroundColor(T.muted.opacity(0.7))
+        Text("/").foregroundColor(T.muted)
 
-      Text(s.current?.title ?? "New thread")
-        .font(.system(size: 14.5, weight: .medium))
-        .foregroundColor(T.text)
-        .lineLimit(1)
-        .padding(.horizontal, 6).padding(.vertical, 4)
-        .clickable(6, fill: s.current != nil)
+        HStack(spacing: 4) {
+          Text(s.current?.title ?? "New thread")
+            .foregroundColor(T.text)
+            .lineLimit(1)
+            .truncationMode(.tail)
+          if s.current != nil {
+            Image(systemName: "chevron.down")
+              .font(.system(size: 9.5, weight: .semibold))
+              .foregroundColor(T.muted)
+              .frame(width: 14, height: 14)
+              .opacity(titleHover ? 1 : 0)
+          }
+        }
+        .contentShape(Rectangle())
+        .onHover { titleHover = $0 }
+        .pointerStyle(s.current != nil ? .link : nil)
         .help(s.current != nil ? "Cliquer pour renommer ce fil" : "")
         .onTapGesture { if let cur = s.current { s.renamingThread = cur } }
+        .layoutPriority(1)
+      }
+      .font(.system(size: 14, weight: .medium))
 
       Spacer(minLength: 16)
 
-      IconButton(name: "list.bullet.rectangle", help: "Infos Qwen & Mac (⌘I)", active: showInfo) {
-        withAnimation(.easeOut(duration: 0.16)) { showInfo.toggle() }
-      }
-      IconButton(name: "globe", help: "Navigateur distant (⇧⌘B)", active: showBrowser) {
-        // Pas d'animation : elle refaisait la mise en page du fil à chaque image (lag).
-        showBrowser.toggle()
+      HStack(spacing: 4) {
+        IconButton(name: "list.bullet.rectangle", help: "Infos Qwen & Mac (⌘I)", active: showInfo) {
+          withAnimation(.easeOut(duration: 0.16)) { showInfo.toggle() }
+        }
+        IconButton(name: "globe", help: "Navigateur distant (⇧⌘B)", active: showBrowser) {
+          // Pas d'animation : elle refaisait la mise en page du fil à chaque image (lag).
+          showBrowser.toggle()
+        }
       }
     }
-    .padding(.horizontal, 14)
-    .frame(height: 48)
-    .background(Color.black.opacity(0.001).onTapGesture(count: 2) { zoomWindow() })
+    .padding(.horizontal, 20)
+    .frame(height: 52)
+    .background(T.canvas.onTapGesture(count: 2) { zoomWindow() })
   }
 }
 
@@ -2323,8 +2617,11 @@ struct ChatArea: View {
   @State private var showScrollToEnd = false
   private let bottomID = "chat-bottom"
 
+  // T3 : colonne de 46rem (736 px) centrée ; marges latérales de 48 px (12 px sous 640 px).
+  static let laneMax: CGFloat = 736
+
   var body: some View {
-    let pad: CGFloat = width < 680 ? 20 : 36
+    let pad: CGFloat = width < 640 ? 12 : 48
     let isHome = (s.current == nil && !s.loadingThread && s.items.isEmpty)
 
     if let e = s.piError {
@@ -2359,16 +2656,16 @@ struct ChatArea: View {
         .help(s.isAbli ? "" : "Changer de projet (⌘N)")
 
         Composer(onFrameChange: onComposerFrame)
-          .frame(maxWidth: 780)
+          .frame(maxWidth: ChatArea.laneMax)
           .padding(.top, 14)
 
         HStack(spacing: 6) {
           Spacer()
-          Image(systemName: s.isAbli ? "lock.shield" : "lock.open").font(.system(size: 12.5))
-          Text(s.isAbli ? "Agent enfermé dans la VM" : "Full access").font(.system(size: 13.5))
+          Image(systemName: s.isAbli ? "lock.shield" : "lock.open").font(.system(size: 11.5))
+          Text(s.isAbli ? "Agent enfermé dans la VM" : "Full access").font(.system(size: 12))
         }
         .foregroundColor(T.muted)
-        .frame(maxWidth: 760)
+        .frame(maxWidth: ChatArea.laneMax - 16)
         Spacer(); Spacer()
       }
       .padding(.horizontal, pad)
@@ -2381,20 +2678,22 @@ struct ChatArea: View {
               let lastId = s.items.last?.id
               // Pile simple : ~70 éléments au plus dans les plus gros fils ; une liste paresseuse estimait mal
               // les hauteurs pendant que le dernier tour grandissait (zones vides / noires).
-              VStack(alignment: .leading, spacing: 26) {
+              // Espacements de T3 : 16 px sous un message de Mohamed ; les tours gèrent les leurs.
+              VStack(alignment: .leading, spacing: 0) {
                 ForEach(s.items) { it in
                   switch it {
                   case .user(_, let txt, let imgs, _):
-                    UserBubble(txt: txt, imgs: imgs, narrow: width < 680)
+                    UserBubble(txt: txt, imgs: imgs, narrow: width < 640)
+                      .padding(.bottom, 16)
                   case .turn(let t):
                     TurnView(t: t, isLast: it.id == lastId).equatable()
                   }
                 }
-                Color.clear.frame(height: 18).id(bottomID)
+                Color.clear.frame(height: 16).id(bottomID)
               }
-              .frame(maxWidth: 780)
+              .frame(maxWidth: ChatArea.laneMax)
               .padding(.horizontal, pad)
-              .padding(.top, 18)
+              .padding(.top, 16)
               .frame(maxWidth: .infinity)
             }
             // Un défilement neuf à chaque changement de fil : aucune position héritée du fil précédent.
@@ -2433,31 +2732,38 @@ struct ChatArea: View {
                 follow = true
                 withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(bottomID, anchor: .bottom) }
               }) {
+                // T3 ScrollToEndButton : Button « glass » « xs » — pilule de 24 px, texte 12 px medium.
                 HStack(spacing: 6) {
                   Image(systemName: "chevron.down")
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundColor(T.muted)
+                    .frame(width: 14, height: 14)
                   Text("Scroll to end")
-                    .font(.system(size: 12.5, weight: .medium))
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(T.text)
                 }
-                .foregroundColor(T.textSecondary)
-                .padding(.horizontal, 12).padding(.vertical, 7)
-                .background(Capsule().fill(T.surfaceRaised))
-                .overlay(Capsule().stroke(T.borderStrong, lineWidth: 1))
-                .shadow(color: .black.opacity(0.5), radius: 10, y: 3)
+                .padding(.horizontal, 8)
+                .frame(height: 24)
+                .background(
+                  Capsule().fill(T.canvas.opacity(0.8))
+                    .background(.ultraThinMaterial, in: Capsule())
+                )
+                .overlay(Capsule().strokeBorder(T.border.opacity(0.6), lineWidth: 1))
+                .shadow(color: .black.opacity(0.3), radius: 2, y: 1)
               }
-              .buttonStyle(.plain)
+              .buttonStyle(PressScaleStyle())
               .pointerStyle(.link)
-              .padding(.bottom, 12)
+              .padding(.bottom, 6)
               .transition(.opacity.combined(with: .scale(scale: 0.94)))
             }
           }
         }
 
         Composer(onFrameChange: onComposerFrame)
-          .frame(maxWidth: 780)
+          .frame(maxWidth: ChatArea.laneMax)
           .padding(.horizontal, pad)
-          .padding(.top, 6)
-          .padding(.bottom, 16)
+          .padding(.top, 4)
+          .padding(.bottom, 12)
       }
     }
   }
@@ -2482,36 +2788,58 @@ struct ChatArea: View {
   }
 }
 
-// Bulle du message de Mohamed (texte découpé en morceaux s'il est très long).
+// Bulle du message de Mohamed (T3 TimelineUserMessageRow) : à droite, 80 % de large au plus, rayon 16,
+// fond --message-surface, padding 12, texte 14 px leading-relaxed (découpé en morceaux s'il est très long).
+// Images au-dessus (T3 : rayon 8, bordure border/80).
 struct UserBubble: View {
   let txt: String
   let imgs: [NSImage]
   let narrow: Bool
 
   var body: some View {
-    HStack {
-      Spacer(minLength: narrow ? 36 : 110)
+    TrailingFraction(fraction: 0.8) {
       VStack(alignment: .trailing, spacing: 8) {
         if !imgs.isEmpty {
-          HStack(spacing: 6) {
+          HStack(spacing: 8) {
             ForEach(Array(imgs.enumerated()), id: \.offset) { _, img in
               Image(nsImage: img)
                 .resizable().aspectRatio(contentMode: .fill)
-                .frame(width: 96, height: 96)
-                .clipShape(RoundedRectangle(cornerRadius: 12))
-                .overlay(RoundedRectangle(cornerRadius: 12).stroke(T.borderStrong, lineWidth: 1))
+                .frame(width: 96, height: 72)
+                .clipShape(RoundedRectangle(cornerRadius: R.lg))
+                .overlay(RoundedRectangle(cornerRadius: R.lg).strokeBorder(T.border.opacity(0.8), lineWidth: 1))
             }
           }
         }
         if !txt.isEmpty {
-          LongText(text: txt, size: 15.5, color: T.text, lineSpacing: 4.5)
+          LongText(text: txt, size: 14, color: T.text, lineSpacing: 6)
             .textSelection(.enabled)
-            .padding(.horizontal, 16).padding(.vertical, 11)
-            .background(RoundedRectangle(cornerRadius: 18).fill(T.message))
-            .overlay(RoundedRectangle(cornerRadius: 18).stroke(T.border, lineWidth: 0.75))
+            .padding(12)
+            .background(RoundedRectangle(cornerRadius: R.xxl).fill(T.message))
         }
       }
     }
+  }
+}
+
+// Place une seule vue contre le bord droit, avec au plus `fraction` de la largeur proposée
+// (équivalent SwiftUI du « max-w-[80%] » de T3), sans GeometryReader.
+struct TrailingFraction: Layout {
+  var fraction: CGFloat
+
+  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    guard let v = subviews.first else { return .zero }
+    let full = proposal.width
+    let inner = v.sizeThatFits(ProposedViewSize(width: full.map { $0 * fraction }, height: nil))
+    return CGSize(width: full ?? inner.width, height: inner.height)
+  }
+
+  func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+    guard let v = subviews.first else { return }
+    let inner = v.sizeThatFits(ProposedViewSize(width: bounds.width * fraction, height: nil))
+    v.place(
+      at: CGPoint(x: bounds.maxX - inner.width, y: bounds.minY),
+      proposal: ProposedViewSize(width: inner.width, height: inner.height)
+    )
   }
 }
 
@@ -2601,16 +2929,17 @@ struct MainView: View {
 
   var body: some View {
     GeometryReader { rootGeo in
-      let sideW: CGFloat = showSidebar ? 286 : 0
+      // T3 : sidebar de 16rem (256 px) avec un trait --sidebar-border (blanc 8 %) à droite.
+      let sideW: CGFloat = showSidebar ? 257 : 0
       let mainW = max(480, rootGeo.size.width - sideW)
       let browserW = showBrowser ? max(380, mainW * 0.45) : 0
       let chatW = mainW - browserW
       let infoColW: CGFloat = 342
-      let wide = chatW >= 780 + 2 * infoColW
+      let wide = chatW >= ChatArea.laneMax + 96 + 2 * infoColW
 
       HStack(spacing: 0) {
         if showSidebar {
-          Sidebar().frame(width: 285)
+          Sidebar().frame(width: 256)
           Rectangle().fill(T.border).frame(width: 1)
         }
         VStack(spacing: 0) {

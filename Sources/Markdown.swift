@@ -46,11 +46,12 @@ final class MDCache {
     case wide([AttributedString])     // UNE ligne très longue, en segments posés côte à côte
   }
 
-  // Couleurs éditoriales façon T3 Code
-  static let bodyTextColor = Color(hex: 0xD4D4D8)
-  static let strongTextColor = Color(hex: 0xFAFAFA)
-  static let codePillBg = Color(hex: 0x1E1E22)
-  static let codePillFg = Color(hex: 0xE6E6EB)
+  // Couleurs de T3 (.chat-markdown) : texte foreground à 90 %, titres et gras en foreground,
+  // code inline sur foreground à 10 %, police à 85 %.
+  static let bodyTextColor = Color(hex: 0xDCDCDC)
+  static let strongTextColor = Color(hex: 0xF5F5F5)
+  static let codePillBg = Color(hex: 0xF5F5F5).opacity(0.10)
+  static let codePillFg = Color(hex: 0xF5F5F5)
 
   func purge() {
     chunksCache.removeAll(keepingCapacity: false)
@@ -201,7 +202,7 @@ final class MDCache {
     for run in attr.runs {
       if let intent = run.inlinePresentationIntent {
         if intent.contains(.code) {
-          attr[run.range].font = .system(size: max(12.5, fontSize - 2), design: .monospaced)
+          attr[run.range].font = .system(size: (fontSize * 0.85).rounded(), design: .monospaced)
           attr[run.range].foregroundColor = Self.codePillFg
           attr[run.range].backgroundColor = Self.codePillBg
           codeRanges.append(run.range)
@@ -217,7 +218,7 @@ final class MDCache {
 
     for r in codeRanges.reversed() {
       var pad = AttributedString("\u{2009}")
-      pad.font = .system(size: max(12.5, fontSize - 2), design: .monospaced)
+      pad.font = .system(size: (fontSize * 0.85).rounded(), design: .monospaced)
       pad.backgroundColor = Self.codePillBg
       attr.insert(pad, at: r.upperBound)
       attr.insert(pad, at: r.lowerBound)
@@ -260,7 +261,7 @@ final class MDCache {
 
       case .quote(let q):
         flushProse()
-        out.append(.quote(nextId(), makeInline(q, fontSize: fontSize - 0.5, baseColor: T.sideMuted, boldColor: Self.bodyTextColor)))
+        out.append(.quote(nextId(), makeInline(q, fontSize: fontSize, baseColor: baseColor, boldColor: boldColor)))
 
       case .rule:
         flushProse()
@@ -271,7 +272,7 @@ final class MDCache {
         cur.append(makeInline(p, fontSize: fontSize, baseColor: baseColor, boldColor: boldColor))
 
       case .heading(let lvl, let h):
-        let sz: CGFloat = lvl == 1 ? 21 : (lvl == 2 ? 18 : (lvl == 3 ? 16.5 : 15.5))
+        let sz: CGFloat = lvl == 1 ? 20 : (lvl == 2 ? 18 : (lvl == 3 ? 16 : 14))
         sep("\n\n")
         cur.append(makeInline(h, fontSize: sz, weight: .semibold, baseColor: boldColor, boldColor: boldColor))
 
@@ -282,7 +283,7 @@ final class MDCache {
           let pad = String(repeating: "    ", count: it.0)
           var bullet = AttributedString("\(pad)  \(it.0 == 0 ? "•" : "◦")  ")
           bullet.font = .system(size: fontSize - 1, weight: .bold)
-          bullet.foregroundColor = T.muted
+          bullet.foregroundColor = baseColor
           cur.append(bullet)
           cur.append(makeInline(it.1, fontSize: fontSize, baseColor: baseColor, boldColor: boldColor))
         }
@@ -296,8 +297,8 @@ final class MDCache {
             cur.append(nl)
           }
           var num = AttributedString("\(it.0)  ")
-          num.font = .system(size: fontSize - 0.5, weight: .medium).monospacedDigit()
-          num.foregroundColor = T.sideMuted
+          num.font = .system(size: fontSize).monospacedDigit()
+          num.foregroundColor = baseColor
           cur.append(num)
           cur.append(makeInline(it.1, fontSize: fontSize, baseColor: baseColor, boldColor: boldColor))
           for sub in it.2 {
@@ -305,7 +306,7 @@ final class MDCache {
             let pad = String(repeating: "    ", count: sub.0)
             var bullet = AttributedString("     \(pad)•  ")
             bullet.font = .system(size: fontSize - 1, weight: .bold)
-            bullet.foregroundColor = T.muted
+            bullet.foregroundColor = baseColor
             cur.append(bullet)
             cur.append(makeInline(sub.1, fontSize: fontSize, baseColor: baseColor, boldColor: boldColor))
           }
@@ -496,7 +497,7 @@ final class MDCache {
   private static func syntaxHighlight(_ code: String) -> AttributedString {
     let ns = NSMutableAttributedString(string: code, attributes: [
       .foregroundColor: NSColor(red: 0.88, green: 0.88, blue: 0.91, alpha: 1),
-      .font: NSFont.monospacedSystemFont(ofSize: 13.5, weight: .regular)
+      .font: NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
     ])
     let full = NSRange(location: 0, length: ns.length)
     func colorize(_ rx: NSRegularExpression?, _ color: NSColor) {
@@ -518,45 +519,44 @@ struct CodeBlockView: View {
   let code: String
   var streaming = false
   @State private var copied = false
+  @State private var copyHover = false
 
+  // T3 MarkdownCodeBlock : rayon 8, fond --input à 32 %, sans bordure en sombre, interligne serré (1,375) ;
+  // en-tête pt 6 / pr 6 / pl 12 : langage en monospace 11 px (foreground à 72 %), bouton copier (icône 12 px).
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
       HStack(spacing: 8) {
-        Text(lang.isEmpty ? "code" : lang.lowercased())
-          .font(.system(size: 12.5, weight: .medium, design: .monospaced))
-          .foregroundColor(T.muted)
+        Text(lang.isEmpty ? "text" : lang.lowercased())
+          .font(.system(size: 11, design: .monospaced))
+          .foregroundColor(T.text.opacity(0.72))
         Spacer()
-        HStack(spacing: 5) {
-          Image(systemName: copied ? "checkmark" : "doc.on.doc")
-            .font(.system(size: 12))
-            .foregroundColor(copied ? T.success : T.muted)
-          Text(copied ? "Copié" : "Copier")
-            .font(.system(size: 12.5, weight: .medium))
-            .foregroundColor(copied ? T.success : T.muted)
-        }
-        .padding(.horizontal, 7).padding(.vertical, 3)
-        .clickable(6)
-        .onTapGesture {
-          NSPasteboard.general.clearContents()
-          NSPasteboard.general.setString(code, forType: .string)
-          copied = true
-          DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
-        }
+        Image(systemName: copied ? "checkmark" : "doc.on.doc")
+          .font(.system(size: 10.5))
+          .foregroundColor(copied ? T.success : (copyHover ? T.text : T.muted))
+          .frame(width: 20, height: 20)
+          .background(RoundedRectangle(cornerRadius: R.sm).fill(copyHover ? T.accentFill : .clear))
+          .contentShape(Rectangle())
+          .onHover { copyHover = $0 }
+          .pointerStyle(.link)
+          .help(copied ? "Copié" : "Copier")
+          .onTapGesture {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(code, forType: .string)
+            copied = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
+          }
       }
-      .padding(.horizontal, 13).padding(.vertical, 8)
-      .background(T.codeHeader)
-
-      Rectangle().fill(T.border).frame(height: 1)
+      .padding(.leading, 12).padding(.trailing, 6).padding(.top, 6)
 
       ScrollView(.horizontal) {
         // Coloré en entier puis découpé aux fins de ligne (voir MDCache.codePieces).
         let pieces = MDCache.shared.codePieces(code, lang: lang)
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 2.5) {
           ForEach(pieces.indices, id: \.self) { i in
             switch pieces[i] {
             case .lines(let attr):
               Text(attr)
-                .lineSpacing(5)
+                .lineSpacing(2.5)
                 .fixedSize(horizontal: false, vertical: true)
             case .wide(let segs):
               HStack(alignment: .firstTextBaseline, spacing: 0) {
@@ -565,15 +565,13 @@ struct CodeBlockView: View {
             }
           }
         }
-        .padding(.horizontal, 15).padding(.vertical, 13)
+        .padding(.horizontal, 12).padding(.top, 6).padding(.bottom, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
       }
       .scrollIndicators(.never)
     }
     .background(T.codeBg)
-    .clipShape(RoundedRectangle(cornerRadius: 11))
-    .overlay(RoundedRectangle(cornerRadius: 11).stroke(T.border, lineWidth: 1))
-    .padding(.vertical, 4)
+    .clipShape(RoundedRectangle(cornerRadius: R.lg))
   }
 }
 
@@ -588,25 +586,26 @@ struct StaticMarkdownView: View, Equatable {
 
   var body: some View {
     let chunks = MDCache.shared.chunks(for: text, fontSize: fontSize, muted: isMuted, cache: true)
-    VStack(alignment: .leading, spacing: 12) {
+    // T3 : blocs séparés de 0,65rem (≈ 10 px), interligne leading-relaxed (≈ 6 px de plus à 14 px).
+    VStack(alignment: .leading, spacing: 10) {
       ForEach(chunks) { chunk in
         switch chunk {
         case .prose(_, let attr):
           Text(attr)
-            .lineSpacing(6.5)
+            .lineSpacing(6)
             .fixedSize(horizontal: false, vertical: true)
 
         case .code(_, let lang, let code):
           CodeBlockView(lang: lang, code: code, streaming: false)
 
         case .quote(_, let q):
-          HStack(alignment: .top, spacing: 13) {
-            RoundedRectangle(cornerRadius: 1.5).fill(T.borderStrong).frame(width: 3)
+          // T3 : filet de 2 px (couleur du texte à 35 %), retrait de 0,8rem, texte de la même couleur.
+          HStack(alignment: .top, spacing: 12.8) {
+            Rectangle().fill(MDCache.bodyTextColor.opacity(0.35)).frame(width: 2)
             Text(q)
               .lineSpacing(6)
               .fixedSize(horizontal: false, vertical: true)
           }
-          .padding(.vertical, 3)
 
         case .table(_, let headers, let rows):
           ScrollView(.horizontal) {
@@ -685,13 +684,13 @@ struct MarkdownView: View, Equatable {
   var body: some View {
     if streaming {
       let (stable, tail) = splitStreaming(text)
-      VStack(alignment: .leading, spacing: 12) {
+      VStack(alignment: .leading, spacing: 10) {
         if !stable.isEmpty {
           StaticMarkdownView(text: stable, fontSize: fontSize, isMuted: isMuted).equatable()
         }
         if !tail.isEmpty {
           // La fin en cours peut être un bloc de code entier (des milliers de lignes) : découpée en morceaux.
-          LongText(text: tail, size: fontSize, color: textColor, lineSpacing: 6.5)
+          LongText(text: tail, size: fontSize, color: textColor, lineSpacing: 6)
         }
       }
     } else {
