@@ -2292,7 +2292,8 @@ struct ChatHeader: View {
         withAnimation(.easeOut(duration: 0.16)) { showInfo.toggle() }
       }
       IconButton(name: "globe", help: "Navigateur distant (⇧⌘B)", active: showBrowser) {
-        withAnimation(.easeOut(duration: 0.16)) { showBrowser.toggle() }
+        // Pas d'animation : elle refaisait la mise en page du fil à chaque image (lag).
+        showBrowser.toggle()
       }
     }
     .padding(.horizontal, 14)
@@ -2667,7 +2668,7 @@ struct MainView: View {
       withAnimation(.easeOut(duration: 0.16)) { showInfo.toggle() }
     }
     .onReceive(NotificationCenter.default.publisher(for: .toggleBrowser)) { _ in
-      withAnimation(.easeOut(duration: 0.16)) { showBrowser.toggle() }
+      showBrowser.toggle()
     }
   }
 

@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import ImageIO
 import Observation
 
 struct BrowserTab: Identifiable, Equatable {
@@ -39,6 +40,10 @@ struct BrowserTab: Identifiable, Equatable {
   @ObservationIgnored private var piAutoSwitchUntil: Date = .distantPast
   @ObservationIgnored private var piHintTokens: [String] = []
   @ObservationIgnored private let decodeQueue = DispatchQueue(label: "local.q3code.cdp.decode", qos: .userInitiated)
+  @ObservationIgnored private var decodeBusy = false
+  @ObservationIgnored private var lastFrameAt: Date = .distantPast
+  @ObservationIgnored private var pendingFrame: String? = nil
+  @ObservationIgnored private var frameTimer: DispatchWorkItem?
   @ObservationIgnored private let urlSession: URLSession = {
     let cfg = URLSessionConfiguration.ephemeral
     cfg.urlCache = nil
@@ -78,8 +83,51 @@ struct BrowserTab: Identifiable, Equatable {
     }.resume()
   }
 
+  // Images du flux : une seule décodée à la fois, au plus ~8 par seconde, et toujours la plus récente.
+  // Une image sautée n'est jamais perdue pour de bon : la dernière reçue est affichée dès que possible
+  // (sinon, si la page s'arrête de bouger, le panneau resterait sur une image périmée).
+  // Le JPEG est vraiment décodé en arrière-plan (NSImage(data:) ne décode qu'au dessin, sur le fil principal).
+  private func scheduleFrame() {
+    guard pendingFrame != nil, !decodeBusy, frameTimer == nil else { return }
+    let wait = 0.12 - Date().timeIntervalSince(lastFrameAt)
+    if wait > 0 {
+      let w = DispatchWorkItem { [weak self] in
+        guard let self else { return }
+        self.frameTimer = nil
+        self.scheduleFrame()
+      }
+      frameTimer = w
+      DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: w)
+      return
+    }
+    guard let b64 = pendingFrame else { return }
+    pendingFrame = nil
+    decodeBusy = true
+    lastFrameAt = Date()
+    decodeQueue.async { [weak self] in
+      let img = RemoteBrowser.decodeFrame(b64)
+      DispatchQueue.main.async {
+        guard let self else { return }
+        self.decodeBusy = false
+        if self.active, let img { self.frame = img }
+        self.scheduleFrame()
+      }
+    }
+  }
+
+  nonisolated static func decodeFrame(_ b64: String) -> NSImage? {
+    guard let d = Data(base64Encoded: b64),
+          let src = CGImageSourceCreateWithData(d as CFData, nil),
+          let cg = CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
+    else { return nil }
+    return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+  }
+
   func stop() {
     resizeWork?.cancel()
+    frameTimer?.cancel()
+    frameTimer = nil
+    pendingFrame = nil
     active = false
     ws?.cancel(with: .goingAway, reason: nil)
     ws = nil
@@ -251,7 +299,7 @@ struct BrowserTab: Identifiable, Equatable {
       "quality": 76,
       "maxWidth": maxW,
       "maxHeight": maxH,
-      "everyNthFrame": 1,
+      "everyNthFrame": 2,
     ], session: s)
   }
 
@@ -292,10 +340,8 @@ struct BrowserTab: Identifiable, Equatable {
         send("Page.screencastFrameAck", ["sessionId": sid], session: s)
       }
       if let b = p["data"] as? String {
-        decodeQueue.async { [weak self] in
-          guard let d = Data(base64Encoded: b), let img = NSImage(data: d) else { return }
-          DispatchQueue.main.async { self?.frame = img }
-        }
+        pendingFrame = b   // la plus récente remplace celle qui attendait
+        scheduleFrame()
       }
     case "Page.frameNavigated":
       if let f = p["frame"] as? [String: Any], f["parentId"] == nil, let u = f["url"] as? String {

@@ -137,6 +137,7 @@ enum PaletteMode: Equatable {
   @ObservationIgnored private var piSession: String? = nil   // fil chargé dans Pi (nil = session neuve ou inconnue)
   @ObservationIgnored private var piFresh = true              // Pi est sur une session neuve et vide
   @ObservationIgnored private var piModelProvider: String? = nil  // fournisseur Pi actuel (nil = inconnu, à redemander)
+  @ObservationIgnored private var piAlive = false             // false après un arrêt de Pi : relancé au prochain envoi
   @ObservationIgnored private var compacting = false          // Pi compacte le fil en cours (working est vrai aussi)
   // Run dont le message n'est pas encore parti vers Pi (Qwen démarre, ou Pi se prépare) : « Arrêter » l'annule.
   @ObservationIgnored private var runSeq = 0
@@ -196,6 +197,7 @@ enum PaletteMode: Equatable {
       self.endRun()
       self.piSession = nil
       self.piFresh = false
+      self.piAlive = false
       self.piError = err.isEmpty ? "Pi s'est arrêté." : err
     }
     loadThreads()
@@ -332,7 +334,7 @@ enum PaletteMode: Equatable {
     if t.path == piSession { apply(); return }
     // Sinon il faudrait faire changer Pi de fil, ce qui couperait son travail.
     if working { showToast("Qwen travaille : renomme ce fil quand il aura fini"); return }
-    preparePi(for: t, cwd: t.cwd, thinking: nil) { [weak self] ok, err in
+    preparePi(for: t, cwd: t.cwd, thinking: nil, syncModel: false) { [weak self] ok, err in
       if ok { apply() } else { self?.showToast(err) }
     }
   }
@@ -771,8 +773,6 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
     DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.2, execute: w)
   }
 
-  // (Re)lance l'unique Pi dans un dossier. Ne change pas le fil affiché.
-  // readThinking : reprendre le niveau de réflexion par défaut de Pi (seulement au lancement de l'appli).
   // Cache KV par défaut : nvfp4 (4 bits). Migration unique : l'ancien défaut int8 enregistré est remplacé une fois.
   static func storedKv() -> String {
     let d = UserDefaults.standard
@@ -804,10 +804,13 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
     }
   }
 
+  // (Re)lance l'unique Pi dans un dossier. Ne change pas le fil affiché.
+  // readThinking : reprendre le niveau de réflexion par défaut de Pi (seulement au lancement de l'appli).
   func startPi(cwd: String, readThinking: Bool = false) {
     piCwd = cwd
     piSession = nil
     piFresh = true
+    piAlive = true
     piModelProvider = nil
     piError = nil
     pi.start(cwd: cwd, command: isAbli ? vmPi : "exec pi --mode rpc")
@@ -965,9 +968,15 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
 
   // Prépare l'unique Pi pour envoyer dans `target` (nil = nouveau fil dans `targetCwd`).
   // À n'appeler que quand Pi est libre : switch_session / new_session coupent un travail en cours.
-  private func preparePi(for target: ThreadInfo?, cwd targetCwd: String, thinking level: String?, _ done: @escaping (Bool, String) -> Void) {
+  // syncModel : false pour un simple renommage (inutile de changer le modèle du fil pour ça).
+  private func preparePi(for target: ThreadInfo?, cwd targetCwd: String, thinking level: String?, syncModel: Bool = true, _ done: @escaping (Bool, String) -> Void) {
+    // Pi s'est arrêté (plantage…) : on le relance d'abord, sinon les commandes partiraient dans le vide
+    // et le fil resterait bloqué en « Working ».
+    if !piAlive {
+      startPi(cwd: target.flatMap { $0.cwd.isEmpty ? nil : $0.cwd } ?? targetCwd)
+    }
     let finish: (Bool, String) -> Void = { [weak self] ok, err in
-      if ok, let self { self.syncPiModel() }
+      if ok, syncModel, let self { self.syncPiModel() }
       if ok, let level, let self { self.pi.send(["type": "set_thinking_level", "level": level]) }
       done(ok, err)
     }
