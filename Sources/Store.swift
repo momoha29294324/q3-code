@@ -789,17 +789,26 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
   }
 
   // Pi garde son modèle par processus et par fil : on le met sur le fournisseur du contexte choisi.
-  // Envoyé juste avant le prompt ; Pi traite ses commandes dans l'ordre.
-  private func syncPiModel() {
+  // ATTENTION : Pi traite ses commandes RPC EN PARALLÈLE (il n'attend pas la fin de l'une pour lire la suivante),
+  // et juste après son lancement sa liste de modèles est encore vide (« Model not found »). On attend donc
+  // la réponse avant de continuer (then), et on réessaie quelques fois pendant le démarrage de Pi.
+  // Sans ça, le message partait sur le profil 128K et Pi compactait vers 115K tokens même en 256K.
+  private func syncPiModel(attempt: Int = 0, then: @escaping () -> Void) {
     let wanted = Store.piProvider(forCtx: ctx)
-    guard !isAbli, piModelProvider != wanted else { return }
+    guard !isAbli, piModelProvider != wanted else { then(); return }
     pi.send(["type": "set_model", "provider": wanted, "modelId": "qwen4"]) { [weak self] r in
       guard let self else { return }
       if r["success"] as? Bool == true {
         self.piModelProvider = wanted
         self.refreshState()
+        then()
+      } else if attempt < 8 {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+          self?.syncPiModel(attempt: attempt + 1, then: then)
+        }
       } else {
         self.showToast("Pi n'a pas pu passer sur \(wanted) : \(r["error"] as? String ?? "erreur")")
+        then()
       }
     }
   }
@@ -975,10 +984,15 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
     if !piAlive {
       startPi(cwd: target.flatMap { $0.cwd.isEmpty ? nil : $0.cwd } ?? targetCwd)
     }
+    // Modèle puis niveau de réflexion, chacun confirmé par Pi AVANT d'envoyer le message
+    // (Pi exécute ses commandes en parallèle : sans attente, le message peut partir avant).
     let finish: (Bool, String) -> Void = { [weak self] ok, err in
-      if ok, syncModel, let self { self.syncPiModel() }
-      if ok, let level, let self { self.pi.send(["type": "set_thinking_level", "level": level]) }
-      done(ok, err)
+      guard ok, let self else { done(ok, err); return }
+      let applyThinking = { [weak self] in
+        guard let self, let level else { done(true, ""); return }
+        self.pi.send(["type": "set_thinking_level", "level": level]) { _ in done(true, "") }
+      }
+      if syncModel { self.syncPiModel(then: applyThinking) } else { applyThinking() }
     }
     let replyOK: ([String: Any]) -> (Bool, String) = { r in
       if r["success"] as? Bool == false { return (false, r["error"] as? String ?? "Pi a refusé la commande") }
