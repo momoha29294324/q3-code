@@ -899,6 +899,7 @@ struct Sidebar: View {
   @Environment(Store.self) var s
   @FocusState private var searchFocus: Bool
   @State private var searchHover = false
+  @State private var workingExpanded = true
 
   var visible: [ThreadInfo] {
     let q = s.search
@@ -922,9 +923,13 @@ struct Sidebar: View {
     VStack(alignment: .leading, spacing: 0) {
       // Barre de titre (T3 : 52 px). Après les feux tricolores : la marque puis « Code » estompé
       // (T3 SidebarBrandMark : text-sm font-medium tracking-tight, « Code » en muted-foreground).
+      // T3 : après les feux, le bouton de repli de la sidebar (28 px), puis la marque.
       HStack(spacing: 6) {
-        Spacer().frame(width: 76)
-        Q3Mark(size: 16)
+        Spacer().frame(width: 70)
+        SidebarIconButton(name: "sidebar.left", help: "Replier la barre latérale (⌘B)") {
+          NotificationCenter.default.post(name: .toggleSidebar, object: nil)
+        }
+        Q3Mark(size: 16).padding(.leading, 4)
         Text("Code").font(.system(size: 14, weight: .medium)).tracking(-0.35).foregroundColor(T.muted)
         Spacer()
       }
@@ -996,14 +1001,9 @@ struct Sidebar: View {
         .padding(.horizontal, 18).padding(.bottom, 6)
       }
 
-      // Liste des fils (T3 : Working → actifs → Settled repliable), cartes de 78 px séparées de 2 px.
+      // Liste des fils actifs (cartes de 78 px séparées de 2 px). Les fils « Settled » dépliés viennent à la suite.
       ScrollView {
         LazyVStack(alignment: .leading, spacing: 0) {
-          if !working.isEmpty {
-            shelfHeader("Working", count: working.count, expanded: true, toggle: nil)
-            ForEach(working) { row($0, settled: false, working: true) }
-          }
-
           if active.isEmpty && working.isEmpty && settled.isEmpty {
             Text(s.search.isEmpty ? "Aucun fil pour l'instant" : "Aucun résultat")
               .font(.system(size: 12)).foregroundColor(T.sideMuted)
@@ -1011,21 +1011,58 @@ struct Sidebar: View {
           } else {
             ForEach(active) { row($0, settled: false, working: false) }
           }
-
-          if !settled.isEmpty {
-            shelfHeader("Settled", count: settled.count, expanded: s.showSettled) {
-              withAnimation(.easeOut(duration: 0.14)) { s.showSettled.toggle() }
+          if s.showSettled && !settled.isEmpty {
+            shelfHeader("Settled", count: settled.count, expanded: true) {
+              withAnimation(.easeOut(duration: 0.14)) { s.showSettled = false }
             }
             .padding(.top, 4)
-            if s.showSettled {
-              ForEach(settled) { row($0, settled: true, working: false) }
-            }
+            ForEach(settled) { row($0, settled: true, working: false) }
           }
         }
         .padding(.horizontal, 8)
-        .padding(.bottom, 16)
+        .padding(.bottom, 8)
       }
       .hideScrollbars()
+
+      // T3 : les étagères « Working » et « Settled » restent en bas de la sidebar, sous la liste.
+      VStack(alignment: .leading, spacing: 0) {
+        if !working.isEmpty {
+          shelfHeader("Working", count: working.count, expanded: workingExpanded) {
+            withAnimation(.easeOut(duration: 0.14)) { workingExpanded.toggle() }
+          }
+          if workingExpanded {
+            ForEach(working) { row($0, settled: false, working: true) }
+          }
+        }
+        if !settled.isEmpty && !s.showSettled {
+          shelfHeader("Settled", count: settled.count, expanded: false) {
+            withAnimation(.easeOut(duration: 0.14)) { s.showSettled = true }
+          }
+        }
+      }
+      .padding(.horizontal, 8)
+
+      // T3 SidebarChromeFooter : rangée de boutons icône de 32 px (icône 16 px) en bas de la sidebar.
+      HStack(spacing: 0) {
+        SidebarFooterButton(name: "slider.horizontal.3", help: "Modèle et réglages de Qwen") {
+          s.showProjectMenu = false
+          s.paletteMode = nil
+          withAnimation(.easeOut(duration: 0.14)) { s.showPicker.toggle() }
+        }
+        SidebarFooterButton(name: "list.bullet.rectangle", help: "Infos Qwen & Mac (⌘I)") {
+          NotificationCenter.default.post(name: .toggleInfo, object: nil)
+        }
+        SidebarFooterButton(name: "globe", help: "Navigateur distant (⇧⌘B)") {
+          NotificationCenter.default.post(name: .toggleBrowser, object: nil)
+        }
+        SidebarFooterButton(name: "command", help: "Palette de commandes (⌘K)") {
+          s.showPicker = false
+          s.showProjectMenu = false
+          withAnimation(.easeOut(duration: 0.14)) { s.paletteMode = s.paletteMode == nil ? .command : nil }
+        }
+        Spacer()
+      }
+      .padding(8)
     }
     .background(T.sidebar)
     .onChange(of: s.focusSearchTick) { _, _ in searchFocus = true }
@@ -1077,6 +1114,28 @@ struct Sidebar: View {
         s.showToast("Chemin copié")
       }
     }
+  }
+}
+
+// Bouton du pied de sidebar (T3 SidebarMenuButton size « icon » : 32 px, rayon 8, icône 16 px en --sidebar-icon-color ;
+// survol : fond row-hover, icône claire).
+struct SidebarFooterButton: View {
+  let name: String
+  var help = ""
+  var action: () -> Void = {}
+  @State private var hover = false
+  var body: some View {
+    Button(action: action) {
+      Image(systemName: name)
+        .font(.system(size: 14, weight: .regular))
+        .foregroundColor(hover ? T.sidebarText : T.sidebarIcon)
+        .frame(width: 32, height: 32)
+        .background(RoundedRectangle(cornerRadius: R.control).fill(hover ? T.rowHover : .clear))
+    }
+    .buttonStyle(PressScaleStyle())
+    .onHover { hover = $0 }
+    .pointerStyle(.link)
+    .help(help)
   }
 }
 
@@ -1443,6 +1502,75 @@ struct StepRow: View, Equatable {
 
 func fmtSecs(_ s: Int) -> String { s < 60 ? "\(s)s" : "\(s / 60)m \(s % 60)s" }
 
+// T3 (work-log presentation) : plusieurs commandes terminées à la suite deviennent une seule ligne « Ran N commands ».
+enum StepSegment: Identifiable {
+  case one(Step)
+  case commands([Step])
+  var id: String {
+    switch self {
+    case .one(let s): return s.id
+    case .commands(let a): return "cmds-" + (a.first?.id ?? "")
+    }
+  }
+}
+
+func stepSegments(_ steps: [Step]) -> [StepSegment] {
+  var out: [StepSegment] = []
+  var run: [Step] = []
+  func flush() {
+    if run.count >= 2 { out.append(.commands(run)) } else { out.append(contentsOf: run.map { .one($0) }) }
+    run = []
+  }
+  for st in steps {
+    if st.kind == "bash" && !st.running { run.append(st) } else { flush(); out.append(.one(st)) }
+  }
+  flush()
+  return out
+}
+
+// Ligne de groupe : même gabarit qu'une étape (24 px, icône terminal, libellé gris, chevron) ;
+// dépliée, chaque commande en dessous, décalée de 28 px.
+struct CommandGroupRow: View {
+  let steps: [Step]
+  @State private var open = false
+  @State private var hover = false
+
+  var body: some View {
+    let failed = steps.contains { $0.isError }
+    VStack(alignment: .leading, spacing: 0) {
+      HStack(spacing: 6) {
+        Image(systemName: "terminal")
+          .font(.system(size: 13))
+          .foregroundColor(failed ? T.error : T.muted)
+          .frame(width: 24, height: 24)
+        Text("Ran \(steps.count) commands")
+          .font(.system(size: 14))
+          .foregroundColor(T.muted)
+          .frame(maxWidth: .infinity, alignment: .leading)
+        Image(systemName: "chevron.right")
+          .font(.system(size: 8.5, weight: .bold))
+          .foregroundColor(T.muted.opacity(0.7))
+          .rotationEffect(.degrees(open ? 90 : 0))
+          .frame(width: 16, height: 16)
+      }
+      .frame(minHeight: 24)
+      .padding(.horizontal, 2).padding(.vertical, 2)
+      .background(RoundedRectangle(cornerRadius: R.md).fill(hover ? T.accentFill : .clear))
+      .contentShape(Rectangle())
+      .onHover { hover = $0 }
+      .pointerStyle(.link)
+      .onTapGesture { withAnimation(.easeOut(duration: 0.2)) { open.toggle() } }
+
+      if open {
+        VStack(alignment: .leading, spacing: 0) {
+          ForEach(steps) { StepRow(st: $0).equatable() }
+        }
+        .padding(.leading, 28)
+      }
+    }
+  }
+}
+
 // T3 WorkingTimelineRow : « Working for 1m 20s » en 14 px gris, ligne de 24 px, trait fin dessous (border/60).
 // Q3 y ajoute la vitesse de Qwen et la lecture du contexte.
 struct WorkingRow: View {
@@ -1540,7 +1668,12 @@ struct TurnView: View, Equatable {
         // Pile simple (pas paresseuse) : une liste paresseuse dans la liste du fil laissait des trous
         // vides pendant le défilement automatique (« juste une barre verticale »).
         VStack(alignment: .leading, spacing: 0) {
-          ForEach(t.steps) { StepRow(st: $0).equatable() }
+          ForEach(stepSegments(t.steps)) { seg in
+            switch seg {
+            case .one(let st): StepRow(st: st).equatable()
+            case .commands(let sts): CommandGroupRow(steps: sts)
+            }
+          }
         }
         .padding(.bottom, 8)
       }
@@ -2537,9 +2670,12 @@ struct ChatHeader: View {
   // projet (pastille 14 px + nom, gris, blanc au survol) / titre (blanc ; un chevron apparaît au survol).
   var body: some View {
     HStack(spacing: 12) {
-      if !showSidebar { Spacer().frame(width: 64) }
-      IconButton(name: "sidebar.left", help: "Barre latérale (⌘B)", active: !showSidebar) {
-        withAnimation(.easeOut(duration: 0.16)) { showSidebar.toggle() }
+      // T3 : le bouton de repli est dans la sidebar ; ici seulement quand elle est fermée.
+      if !showSidebar {
+        Spacer().frame(width: 64)
+        IconButton(name: "sidebar.left", help: "Barre latérale (⌘B)") {
+          withAnimation(.easeOut(duration: 0.16)) { showSidebar.toggle() }
+        }
       }
       HStack(spacing: 12) {
         HStack(spacing: 6) {
