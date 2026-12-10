@@ -97,7 +97,7 @@ enum PaletteMode: Equatable {
   var mode: String = "classic"
   var vision: Bool = UserDefaults.standard.bool(forKey: "vision")
   var ctx: Int = UserDefaults.standard.object(forKey: "ctx") as? Int ?? 131072
-  var kv: String = UserDefaults.standard.string(forKey: "kv") ?? "int8"
+  var kv: String = Store.storedKv()
   var serverError: String?
   var starting = false
 
@@ -136,6 +136,7 @@ enum PaletteMode: Equatable {
   @ObservationIgnored private var piCwd = NSHomeDirectory() + "/Documents"
   @ObservationIgnored private var piSession: String? = nil   // fil chargé dans Pi (nil = session neuve ou inconnue)
   @ObservationIgnored private var piFresh = true              // Pi est sur une session neuve et vide
+  @ObservationIgnored private var piModelProvider: String? = nil  // fournisseur Pi actuel (nil = inconnu, à redemander)
   @ObservationIgnored private var compacting = false          // Pi compacte le fil en cours (working est vrai aussi)
   // Run dont le message n'est pas encore parti vers Pi (Qwen démarre, ou Pi se prépare) : « Arrêter » l'annule.
   @ObservationIgnored private var runSeq = 0
@@ -771,10 +772,42 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
 
   // (Re)lance l'unique Pi dans un dossier. Ne change pas le fil affiché.
   // readThinking : reprendre le niveau de réflexion par défaut de Pi (seulement au lancement de l'appli).
+  // Cache KV par défaut : nvfp4 (4 bits). Migration unique : l'ancien défaut int8 enregistré est remplacé une fois.
+  static func storedKv() -> String {
+    let d = UserDefaults.standard
+    if !d.bool(forKey: "kvDefaultNvfp4") {
+      d.set("nvfp4", forKey: "kv")
+      d.set(true, forKey: "kvDefaultNvfp4")
+    }
+    return d.string(forKey: "kv") ?? "nvfp4"
+  }
+
+  // Fournisseur Pi (models.json) selon le contexte choisi : 256K, 128K, sinon 64K (32K n'a pas de fournisseur propre).
+  static func piProvider(forCtx c: Int) -> String {
+    c >= 262144 ? "qwen4-256k" : (c >= 131072 ? "qwen4-128k" : "qwen4-64k")
+  }
+
+  // Pi garde son modèle par processus et par fil : on le met sur le fournisseur du contexte choisi.
+  // Envoyé juste avant le prompt ; Pi traite ses commandes dans l'ordre.
+  private func syncPiModel() {
+    let wanted = Store.piProvider(forCtx: ctx)
+    guard !isAbli, piModelProvider != wanted else { return }
+    pi.send(["type": "set_model", "provider": wanted, "modelId": "qwen4"]) { [weak self] r in
+      guard let self else { return }
+      if r["success"] as? Bool == true {
+        self.piModelProvider = wanted
+        self.refreshState()
+      } else {
+        self.showToast("Pi n'a pas pu passer sur \(wanted) : \(r["error"] as? String ?? "erreur")")
+      }
+    }
+  }
+
   func startPi(cwd: String, readThinking: Bool = false) {
     piCwd = cwd
     piSession = nil
     piFresh = true
+    piModelProvider = nil
     piError = nil
     pi.start(cwd: cwd, command: isAbli ? vmPi : "exec pi --mode rpc")
     refreshState(readThinking: readThinking)
@@ -786,6 +819,7 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
       if let m = d["model"] as? [String: Any] {
         self.modelName = (m["name"] as? String) ?? (m["id"] as? String) ?? "Qwen4"
         if let cw = m["contextWindow"] as? Int { self.contextMax = cw }
+        if let p = m["provider"] as? String { self.piModelProvider = p }
       }
       if readThinking, let t = d["thinkingLevel"] as? String { self.thinking = t }
     }
@@ -932,6 +966,7 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
   // À n'appeler que quand Pi est libre : switch_session / new_session coupent un travail en cours.
   private func preparePi(for target: ThreadInfo?, cwd targetCwd: String, thinking level: String?, _ done: @escaping (Bool, String) -> Void) {
     let finish: (Bool, String) -> Void = { [weak self] ok, err in
+      if ok, let self { self.syncPiModel() }
       if ok, let level, let self { self.pi.send(["type": "set_thinking_level", "level": level]) }
       done(ok, err)
     }
@@ -945,7 +980,7 @@ for f in glob.glob(os.path.expanduser('~/.pi/agent/sessions/*/*.jsonl')):
       if !isAbli && !t.cwd.isEmpty && t.cwd != piCwd { startPi(cwd: t.cwd) }
       pi.send(["type": "switch_session", "sessionPath": t.path]) { [weak self] r in
         let (ok, err) = replyOK(r)
-        if ok, let self { self.piSession = t.path; self.piFresh = false }
+        if ok, let self { self.piSession = t.path; self.piFresh = false; self.piModelProvider = nil }
         finish(ok, err)
       }
     } else {

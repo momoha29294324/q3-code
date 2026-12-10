@@ -1518,9 +1518,9 @@ struct ModelPicker: View {
         Rectangle().fill(T.border).frame(height: 1)
 
         HStack(spacing: 8) {
-          // Contexte : 32K / 64K / 128K
+          // Contexte : 32K / 64K / 128K / 256K
           HStack(spacing: 2) {
-            ForEach([(32768, "32K"), (65536, "64K"), (131072, "128K")], id: \.0) { c, l in
+            ForEach([(32768, "32K"), (65536, "64K"), (131072, "128K"), (262144, "256K")], id: \.0) { c, l in
               Text(l)
                 .font(.system(size: 13, weight: s.ctx == c ? .semibold : .regular))
                 .foregroundColor(s.ctx == c ? T.text : T.muted)
